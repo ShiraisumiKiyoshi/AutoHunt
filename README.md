@@ -14,9 +14,9 @@ FFXIV 国服 Dalamud 自动狩猎插件。作者：雷霆大宝贝
 | 插件 | 用途 | 必需 |
 |---|---|---|
 | vnavmesh | 寻路与飞行导航 | 是 |
-| Lifestream | 服务器传送 | 推荐 |
 | Rotation Solver Reborn | 自动输出 | 是 |
 | Daily Routines - 快捷切换副本区 | 切换副本区 | 是 |
+| Daily Routines - 快捷跨界传送 | 服务器传送 | 推荐 |
 | Boss Mod | 自动躲避机制 | 推荐 |
 
 ## 安装
