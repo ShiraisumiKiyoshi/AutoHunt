@@ -1,5 +1,4 @@
 using AutoHunt.Tasks;
-using ECommons.ExcelServices;
 using ECommons.GameHelpers;
 using Lumina.Excel.Sheets;
 
@@ -8,28 +7,27 @@ namespace AutoHunt;
 /// <summary>
 /// 跨区（数据中心传送）控制器。
 /// 触发：结束地图击杀满（EndMapWatcher）或手动取消全部车头。
-/// 流程：（可选）取消车头 →（不在最近车次前 30 分钟内时等待）→ 解散小队（如在小队中）→ 传送到「跨区前传送到城市」
-/// → 跨区到狩猎时间表中「本地时间下一个时间点」对应的服务器（无需等待到点）
+/// 流程：（可选）取消车头 →（不在最近车次前 30 分钟内时等待）→ 跨区（DR 快捷跨界传送 /pdr worldtravel）
 /// → 传送到「跨区后传送到水晶」（可选）
-/// → 按招募标签配置自动开启队员招募（可选，需同时启用「启用一键创建队员招募」）。
+/// →（可选）获取车头 →（可选）开启队员招募。
+/// 跨区不再依赖 Lifestream：改用 Daily Routines 的「快捷跨区传送」，传送目的地城市由其自带功能处理，
+/// 因此本插件不再执行「解散小队」与「跨区前传送到城市」两个步骤。
 /// 车次判定：本地时间处于某车次时间前 0~30 分钟内才立即跨区；否则等待到最近车次的前 30 分钟窗口再开始。
 /// 自带状态机，不占用 TaskManager（留给招募任务链等任务使用）。
 /// </summary>
 internal static class CrossRegionController
 {
-    private enum Phase { Inactive, WaitSchedule, CancelConductors, DisbandParty, ToPreCity, DcTravel, ToPostCrystal, FetchConductors, CreatePF }
+    private enum Phase { Inactive, WaitSchedule, CancelConductors, DcTravel, ToPostCrystal, FetchConductors, CreatePF }
 
     private static Phase phase = Phase.Inactive;
     private static DateTime stepStart = DateTime.MinValue;
     private static string targetWorld = "";
+    private static string worldAtStart = "";
+    private static int travelAttempts = 0;
     private static bool pfEnqueued = false;
     private static bool fetchEnqueued = false;
     private static bool wasBetweenAreas = false;
-    private static DateTime citySince = DateTime.MinValue;
-    private static int preTpAttempts = 0;
-    private static bool hadParty = false;            // 触发跨区时是否曾处于小队中（用于提示语区分）
-    private static bool lifestreamStarted = false;   // DcTravel 触发时 Lifestream 是否已接受指令
-    private static bool lifestreamWasBusy = false;   // DcTravel 期间是否观察到 Lifestream 忙
+    private static bool worldChanged = false;
 
     internal static bool Active => phase != Phase.Inactive;
 
@@ -39,8 +37,6 @@ internal static class CrossRegionController
         Phase.Inactive => "未运行",
         Phase.WaitSchedule => WaitStateText,
         Phase.CancelConductors => "取消车头",
-        Phase.DisbandParty => "解散小队",
-        Phase.ToPreCity => $"前往跨区城市（{PreCityName}）",
         Phase.DcTravel => $"跨区传送中（→ {targetWorld}）",
         Phase.ToPostCrystal => "传送到跨区后水晶",
         Phase.FetchConductors => "自动获取车头",
@@ -49,7 +45,7 @@ internal static class CrossRegionController
     };
 
     /// <summary>跨区阶段进度链（操作条显示）：阶段名列表 + 当前阶段下标，-1 = 未运行。</summary>
-    internal static readonly string[] PhaseStepNames = { "等待车次", "取消车头", "解散小队", "传送城市", "跨区", "传送水晶", "获取车头", "开招募" };
+    internal static readonly string[] PhaseStepNames = { "等待车次", "取消车头", "跨区", "传送水晶", "获取车头", "开招募" };
 
     internal static (string[] Names, int Current) PhaseSteps
     {
@@ -59,28 +55,24 @@ internal static class CrossRegionController
             {
                 Phase.WaitSchedule => 0,
                 Phase.CancelConductors => 1,
-                Phase.DisbandParty => 2,
-                Phase.ToPreCity => 3,
-                Phase.DcTravel => 4,
-                Phase.ToPostCrystal => 5,
-                Phase.FetchConductors => 6,
-                Phase.CreatePF => 7,
+                Phase.DcTravel => 2,
+                Phase.ToPostCrystal => 3,
+                Phase.FetchConductors => 4,
+                Phase.CreatePF => 5,
                 _ => -1,
             };
             return (PhaseStepNames, cur);
         }
     }
 
-    /// <summary>跨区前城市定义：显示名 / Aetheryte RowId / TerritoryType。</summary>
-    internal static readonly (string Name, uint AetheryteId, uint Territory)[] PreCities =
-    {
-        ("格里达尼亚新街", 2, 132),
-        ("利姆萨·罗敏萨下层甲板", 8, 129),
-        ("乌尔达哈现世回廊", 9, 130),
-    };
+    /// <summary>默认跨区指令：Daily Routines 的快捷跨界传送，服务器名接在其后。</summary>
+    internal const string DefaultWorldTravelCommand = "/pdr worldtravel";
 
-    private static (string Name, uint AetheryteId, uint Territory) PreCity => PreCities[Math.Clamp(P.Config.CrossRegionPreCity, 0, PreCities.Length - 1)];
-    private static string PreCityName => PreCity.Name;
+    /// <summary>当前生效的跨区指令（配置为空时用默认值）。</summary>
+    internal static string WorldTravelCommand
+        => P.Config.CrossRegionWorldTravelCommand.IsNullOrEmpty()
+            ? DefaultWorldTravelCommand
+            : P.Config.CrossRegionWorldTravelCommand.Trim();
 
     /// <summary>车次窗口：本地时间处于车次时间前多少分钟内才立即跨区，否则等待到窗口。</summary>
     internal const int ScheduleWindowMinutes = 30;
@@ -125,9 +117,9 @@ internal static class CrossRegionController
             Notify.Error("跨区：狩猎时间表中没有有效的时间条目（需为 HHMM 且时间合法），已取消跨区流程。");
             return;
         }
-        if (!DependencyChecker.IsInstalled("Lifestream"))
+        if (!DependencyChecker.IsInstalled("DailyRoutines", "Daily Routines"))
         {
-            Notify.Error("跨区：未安装 Lifestream，无法跨区传送，已取消跨区流程。");
+            Notify.Error("跨区：未安装 Daily Routines（DR），无法使用快捷跨界传送，已取消跨区流程。");
             return;
         }
 
@@ -147,26 +139,29 @@ internal static class CrossRegionController
             // 不在任何车次的前 30 分钟内：进入等待阶段，直到最近车次的前 30 分钟窗口再开始跨区
             phase = Phase.WaitSchedule;
             stepStart = DateTime.Now;
-            hadParty = false;
             var t = pick.Value.time;
             var waitMin = pick.Value.delta - ScheduleWindowMinutes;
             Notify.Info($"跨区：当前不在最近车次 {t / 60:00}:{t % 60:00} 的前 {ScheduleWindowMinutes} 分钟内，等待约 {waitMin} 分钟后自动开始跨区。");
             PluginLog.Information($"[AutoHunt] 跨区：进入等待车次阶段（最近车次 {t}，距开始跨区 {waitMin} 分钟）");
             return;
         }
+        EnterCancelConductors();
+        PluginLog.Information($"[AutoHunt] 跨区流程启动：快捷跨界传送（/pdr worldtravel），时间表 {P.Config.CrossRegionSchedule.Count} 条");
+        Notify.Info($"跨区流程已启动：{(P.Config.CrossRegionAutoCancelConductor ? "先取消车头，之后" : "")}使用 DR 快捷跨界传送跨区。");
+    }
+
+    /// <summary>进入「取消车头」阶段（等待车次结束后也从这里进入）。</summary>
+    private static void EnterCancelConductors()
+    {
         phase = Phase.CancelConductors;
         stepStart = DateTime.Now;
-        wasBetweenAreas = false;
         targetWorld = "";
+        worldAtStart = "";
+        travelAttempts = 0;
+        wasBetweenAreas = false;
+        worldChanged = false;
         pfEnqueued = false;
         fetchEnqueued = false;
-        citySince = DateTime.MinValue;
-        preTpAttempts = 0;
-        lifestreamStarted = false;
-        lifestreamWasBusy = false;
-        hadParty = false;
-        PluginLog.Information($"[AutoHunt] 跨区流程启动：前城市={PreCityName}(地图{PreCity.Territory})，时间表{P.Config.CrossRegionSchedule.Count}条");
-        Notify.Info($"跨区流程已启动：{(P.Config.CrossRegionAutoCancelConductor ? "先取消车头，之后" : "")}解散小队并传送至 {PreCityName} 跨区。");
     }
 
     /// <summary>停止并复位跨区流程。</summary>
@@ -174,14 +169,12 @@ internal static class CrossRegionController
     {
         phase = Phase.Inactive;
         targetWorld = "";
+        worldAtStart = "";
+        travelAttempts = 0;
         pfEnqueued = false;
         fetchEnqueued = false;
         wasBetweenAreas = false;
-        citySince = DateTime.MinValue;
-        preTpAttempts = 0;
-        lifestreamStarted = false;
-        lifestreamWasBusy = false;
-        hadParty = false;
+        worldChanged = false;
     }
 
     /// <summary>
@@ -191,16 +184,14 @@ internal static class CrossRegionController
     internal static void CompensatePause(long pauseMs)
     {
         if (pauseMs <= 0) return;
-        var ts = TimeSpan.FromMilliseconds(pauseMs);
-        if (stepStart != DateTime.MinValue) stepStart += ts;
-        if (citySince != DateTime.MinValue) citySince += ts;
+        if (stepStart != DateTime.MinValue) stepStart += TimeSpan.FromMilliseconds(pauseMs);
     }
 
     public static void Update()
     {
         if (phase == Phase.Inactive) return;
         if (!Player.Available) return;
-        if (S.LifestreamIPC == null || S.TeleporterIPC == null) return;
+        if (S.TeleporterIPC == null) return;
 
         // 总开关：关闭时立即复位（正常情况下主循环闸门已提前拦截，此处兜底）
         if (!P.Config.Enabled)
@@ -229,9 +220,7 @@ internal static class CrossRegionController
             {
                 case Phase.WaitSchedule: UpdateWaitSchedule(); break;
                 case Phase.CancelConductors: UpdateCancelConductors(); break;
-                case Phase.DisbandParty: UpdateDisbandParty(); break;
-                case Phase.ToPreCity: UpdateToPreCity(); break;
-                    case Phase.DcTravel: UpdateDcTravel(); break;
+                case Phase.DcTravel: UpdateDcTravel(); break;
                 case Phase.ToPostCrystal: UpdateToPostCrystal(); break;
                 case Phase.FetchConductors: UpdateFetchConductors(); break;
                 case Phase.CreatePF: UpdateCreatePF(); break;
@@ -262,9 +251,7 @@ internal static class CrossRegionController
         {
             var t = pick.Value.time;
             Notify.Info($"跨区：已进入车次 {t / 60:00}:{t % 60:00} 的前 {ScheduleWindowMinutes} 分钟窗口，开始跨区流程。");
-            phase = Phase.CancelConductors;
-            stepStart = DateTime.Now;
-            hadParty = false;
+            EnterCancelConductors();
             return;
         }
 
@@ -279,191 +266,80 @@ internal static class CrossRegionController
     // ===== 阶段 1：取消车头（可选步骤，开关不影响后续流程） =====
 
     /// <summary>
-    /// 「自动取消车头」开启且存在车头时，在解散小队前先取消全部车头；
-    /// 关闭或没有车头则直接跳过本阶段进入解散小队——两种情况后续流程完全一致。
+    /// 「自动取消车头」开启且存在车头时，跨区前先取消全部车头；
+    /// 关闭或没有车头则直接跳过本阶段进入跨区——两种情况后续流程完全一致。
     /// 注意此处清空车头不再回调 Begin（流程已在进行中），用 triggerCrossRegion: false 防止重入。
     /// </summary>
     private static void UpdateCancelConductors()
     {
         if (P.Config.CrossRegionAutoCancelConductor && Conductor.IsValid)
         {
-            Notify.Info("跨区：按「自动取消车头」开关，解散小队前先取消全部车头。");
+            Notify.Info("跨区：按「自动取消车头」开关，跨区前先取消全部车头。");
             Conductor.ClearAll(triggerCrossRegion: false);
         }
-        phase = Phase.DisbandParty;
-        stepStart = DateTime.Now;
-        hadParty = false;
+        EnterDcTravel();
     }
 
-    // ===== 阶段 2：解散小队 =====
+    // ===== 阶段 2：跨区（DR 快捷跨界传送） =====
 
-    private static void UpdateDisbandParty()
+    /// <summary>取下一个车次的服务器，执行 DR 快捷跨界传送。</summary>
+    private static void EnterDcTravel()
     {
-        // 不在任何小队中（Svc.Party 不含未组队的自己）→ 直接进入下一阶段
-        if (Svc.Party.Count == 0)
+        var next = GetNextEntry();
+        if (next == null)
         {
-            EnterToPreCity(hadParty ? "跨区：已脱离小队，开始传送。" : "跨区：当前没有小队，直接开始传送。");
+            Notify.Error("跨区：找不到有效的时间表条目，已中止。");
+            Reset();
             return;
         }
-        hadParty = true;
-
-        // 自动点掉"是否解散队伍"确认框（只确认内容含"解散"的弹窗，避免误点其他确认）
-        ConfirmDisbandDialog();
-
-        if ((DateTime.Now - stepStart).TotalSeconds > 15)
+        targetWorld = next.Value.entry.World?.Trim() ?? "";
+        if (string.IsNullOrEmpty(targetWorld))
         {
-            // 解散超时（通常不是队长，无权解散）：退而求其次自行退出队伍
-            if (EzThrottler.Throttle("WYCrossLeave", 5000))
-            {
-                Notify.Warning("跨区：解散队伍超时（可能不是队长，无权解散），改为自行退出队伍。");
-                Chat.Instance.ExecuteCommand("/leave");
-            }
-            if ((DateTime.Now - stepStart).TotalSeconds > 40)
-            {
-                Notify.Warning("跨区：退出队伍也超时，跳过解散直接继续跨区流程。");
-                EnterToPreCity(null);
-            }
-            return;
-        }
-
-        // 节流执行解散命令（游戏无 /pdisband，正确命令为 /pcmd breakup），等待队伍解散
-        if (EzThrottler.Throttle("WYCrossDisband", 3000))
-        {
-            Chat.Instance.ExecuteCommand("/pcmd breakup");
-        }
-    }
-
-    /// <summary>自动确认"解散队伍"弹窗（仅当弹窗文本包含"解散"时点"是"）。</summary>
-    private static void ConfirmDisbandDialog()
-    {
-        try
-        {
-            var addon = Svc.GameGui.GetAddonByName("SelectYesno");
-            if (addon == nint.Zero) return;
-            if (!EzThrottler.Throttle("WYCrossDisbandYes", 500)) return;
-            var m = new ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.SelectYesno(addon);
-            if (m.Text.Contains("解散")) m.Yes();
-        }
-        catch { }
-    }
-
-    private static void EnterToPreCity(string msg)
-    {
-        if (msg != null) Notify.Info(msg);
-        phase = Phase.ToPreCity;
-        stepStart = DateTime.Now;
-        citySince = DateTime.MinValue;
-        preTpAttempts = 0;
-    }
-
-    // ===== 阶段 3：传送到跨区前城市 =====
-
-    private static void UpdateToPreCity()
-    {
-        var city = PreCity;
-        var betweenAreas = Svc.Condition[ConditionFlag.BetweenAreas] || Svc.Condition[ConditionFlag.BetweenAreas51];
-        // 连续停留在城市地图的时长（Interactable 可能因 UI 占用短暂失败，停留 5 秒即视为已到达）
-        var inCity = Svc.ClientState.TerritoryType == city.Territory && !betweenAreas;
-        if (inCity && citySince == DateTime.MinValue) citySince = DateTime.Now;
-        if (!inCity) citySince = DateTime.MinValue;
-        var arrived = inCity && (Player.Interactable || (DateTime.Now - citySince).TotalSeconds >= 5);
-
-        if (arrived)
-        {
-            // 已在城市 → 立即跨区到本地时间下一个时间点对应的服务器（无需等待到点）
-            var next = GetNextEntry();
-            if (next == null)
-            {
-                Notify.Error("跨区：找不到有效的时间表条目，已中止。");
-                Reset();
-                return;
-            }
-            targetWorld = next.Value.entry.World;
-            if (string.IsNullOrWhiteSpace(targetWorld))
-            {
-                Notify.Error("跨区：时间表条目未选择服务器，请在「跨区」标签的时间表中为该时间点选择服务器，已中止。");
-                Reset();
-                return;
-            }
-            // 优先用 Lifestream ChangeWorld IPC（明确返回成功/失败），失败时退回 /li 命令
-            var cw = S.LifestreamIPC.TryChangeWorld(targetWorld);
-            PluginLog.Information($"[AutoHunt] 跨区：ChangeWorld({targetWorld}) → {cw?.ToString() ?? "IPC不可用"}");
-            if (cw == false)
-            {
-                Notify.Error($"跨区：Lifestream 拒绝切换到「{targetWorld}」（服务器名无效或 Lifestream 正忙），已中止。");
-                Reset();
-                return;
-            }
-            if (cw == null && !S.LifestreamIPC.TryExecuteCommand(targetWorld))
-            {
-                Notify.Error($"跨区：Lifestream IPC 不可用，无法跨区到「{targetWorld}」，已中止。");
-                Reset();
-                return;
-            }
-            lifestreamStarted = true;
-            stepStart = DateTime.Now;
-            wasBetweenAreas = false;
-            phase = Phase.DcTravel;
-            Notify.Info($"跨区：已到达 {city.Name}，直接开始跨区至「{targetWorld}」…");
-            return;
-        }
-
-        if ((DateTime.Now - stepStart).TotalSeconds > 180)
-        {
-            Notify.Error($"跨区：传送前往跨区城市超时（当前地图 {Svc.ClientState.TerritoryType}，目标 {city.Territory}），已中止。");
+            Notify.Error("跨区：时间表条目未选择服务器，请在「跨区」标签的时间表中为该时间点选择服务器，已中止。");
             Reset();
             return;
         }
 
-        if (betweenAreas) return;
-        if (Svc.Condition[ConditionFlag.InCombat] || Svc.Condition[ConditionFlag.Casting]) return;
-        if (!Player.Interactable || Player.IsAnimationLocked) return;
-
-        // 节流尝试传送（8 秒一次、最多 5 次，避免重复传送刷屏/烧钱）
-        if (EzThrottler.Throttle("WYCrossPreTp", 8000))
+        // 记录当前服务器，用于判定「确实跨过去了」
+        worldAtStart = InstanceController.GetCurrentWorldName();
+        if (!string.IsNullOrEmpty(worldAtStart) && worldAtStart == targetWorld)
         {
-            if (++preTpAttempts > 5)
-            {
-                Notify.Error($"跨区：多次传送未能到达 {city.Name}（当前地图 {Svc.ClientState.TerritoryType}），已中止。");
-                Reset();
-                return;
-            }
-            PluginLog.Information($"[AutoHunt] 跨区：第{preTpAttempts}次尝试传送至 {city.Name}（当前地图 {Svc.ClientState.TerritoryType}，目标地图 {city.Territory}，BetweenAreas={betweenAreas}，Interactable={Player.Interactable}）");
-            if (!S.TeleporterIPC.TryTeleport(city.AetheryteId, 0)
-                && !S.LifestreamIPC.TryTeleport(city.AetheryteId))
-            {
-                AutoHunt.NativeTeleport(city.AetheryteId);
-            }
+            Notify.Info($"跨区：当前已在「{targetWorld}」，跳过跨区传送。");
+            phase = Phase.ToPostCrystal;
+            stepStart = DateTime.Now;
+            wasBetweenAreas = false;
+            return;
         }
+        travelAttempts = 0;
+        wasBetweenAreas = false;
+        worldChanged = false;
+        phase = Phase.DcTravel;
+        stepStart = DateTime.Now;
+        PluginLog.Information($"[AutoHunt] 跨区：从「{worldAtStart}」跨往「{targetWorld}」（{WorldTravelCommand} {targetWorld}）");
+        Notify.Info($"跨区：开始跨区至「{targetWorld}」…");
     }
-
-    // ===== 阶段 4：等待跨区传送完成 =====
 
     private static void UpdateDcTravel()
     {
         var betweenAreas = Svc.Condition[ConditionFlag.BetweenAreas] || Svc.Condition[ConditionFlag.BetweenAreas51];
         if (betweenAreas) wasBetweenAreas = true;
-        if (S.LifestreamIPC.GetIsBusy()) lifestreamWasBusy = true;
+
+        var nowWorld = InstanceController.GetCurrentWorldName();
+        if (!string.IsNullOrEmpty(worldAtStart) && !string.IsNullOrEmpty(nowWorld) && nowWorld != worldAtStart)
+            worldChanged = true;
 
         var elapsed = (DateTime.Now - stepStart).TotalSeconds;
 
-        // 早期失败检测：30 秒内 Lifestream 从未忙过、也未发生读图 → 指令没有生效
-        if (elapsed > 30 && !wasBetweenAreas && !lifestreamWasBusy && !S.LifestreamIPC.GetIsBusy())
+        // 到达判定：服务器确实变了（或名字与目标一致）、读图结束、角色可操作
+        var arrived = !betweenAreas && Player.Interactable
+            && (worldChanged || (!string.IsNullOrEmpty(nowWorld) && nowWorld == targetWorld));
+        if (elapsed > 3 && arrived)
         {
-            PluginLog.Information($"[AutoHunt] 跨区：30秒内 Lifestream 无任何动作（目标 {targetWorld}）");
-            Notify.Error($"跨区：Lifestream 未响应跨区指令（目标「{targetWorld}」）。请检查：①时间表中的服务器名是否正确 ②Lifestream 设置中「跨大区传送」是否开启。已中止。");
-            Reset();
-            return;
-        }
-
-        // 跨区至少需要约 1 分钟（读图/切服）；要求至少经历过一次读图或切区，且 Lifestream 空闲、角色可操作
-        if (elapsed > 60 && wasBetweenAreas && !betweenAreas
-            && Player.Interactable && !S.LifestreamIPC.GetIsBusy())
-        {
+            LogArrival(nowWorld);
             phase = Phase.ToPostCrystal;
             stepStart = DateTime.Now;
             wasBetweenAreas = false;
-            Notify.Info($"跨区：已到达「{targetWorld}」。");
+            Notify.Info($"跨区：已到达「{nowWorld}」。");
             return;
         }
 
@@ -471,10 +347,35 @@ internal static class CrossRegionController
         {
             Notify.Error("跨区：等待跨区传送超时（10 分钟），已中止。");
             Reset();
+            return;
+        }
+
+        // 指令重发：DR 未响应时每 20 秒重试一次，最多 3 次，避免空等
+        if (betweenAreas) return;
+        if (Svc.Condition[ConditionFlag.InCombat] || Svc.Condition[ConditionFlag.Casting]) return;
+        if (!Player.Interactable || Player.IsAnimationLocked) return;
+
+        if (EzThrottler.Throttle("WYCrossDcTravel", 20000))
+        {
+            if (travelAttempts >= 3)
+            {
+                PluginLog.Information($"[AutoHunt] 跨区：已发送 {travelAttempts} 次跨区指令仍未触发传送（目标 {targetWorld}）");
+                Notify.Error($"跨区：快捷跨界传送未响应（目标「{targetWorld}」）。请检查："
+                    + "①时间表中的服务器名是否正确 ②Daily Routines 设置中「快捷跨界传送」是否开启。已中止。");
+                Reset();
+                return;
+            }
+            travelAttempts++;
+            PluginLog.Information($"[AutoHunt] 跨区：第{travelAttempts}次发送 {WorldTravelCommand} {targetWorld}");
+            Chat.ExecuteCommand($"{WorldTravelCommand} {targetWorld}");
         }
     }
 
-    // ===== 阶段 5：传送到跨区后水晶 =====
+    private static void LogArrival(string nowWorld)
+        => PluginLog.Information($"[AutoHunt] 跨区：已到达「{nowWorld}」（目标「{targetWorld}」，"
+            + $"读图 {wasBetweenAreas}，服务器变更 {worldChanged}）");
+
+    // ===== 阶段 3：传送到跨区后水晶 =====
 
     private static void UpdateToPostCrystal()
     {
@@ -511,8 +412,7 @@ internal static class CrossRegionController
 
         if (EzThrottler.Throttle("WYCrossPostTp", 2000))
         {
-            if (!S.TeleporterIPC.TryTeleport(post, 0)
-                && !S.LifestreamIPC.TryTeleport(post))
+            if (!S.TeleporterIPC.TryTeleport(post, 0))
             {
                 AutoHunt.NativeTeleport(post);
             }
@@ -537,7 +437,7 @@ internal static class CrossRegionController
         }
     }
 
-    // ===== 阶段 6：自动获取车头 =====
+    // ===== 阶段 4：自动获取车头 =====
 
     private static void UpdateFetchConductors()
     {
@@ -573,7 +473,7 @@ internal static class CrossRegionController
         }
     }
 
-    // ===== 阶段 7：自动开启招募 =====
+    // ===== 阶段 5：自动开启招募 =====
 
     private static void UpdateCreatePF()
     {
@@ -669,15 +569,6 @@ internal static class CrossRegionController
         return null;
     }
 
-    /// <summary>把解析出的分钟数换算为下一次到达的本地时间（今天已过则视为明天）。</summary>
-    private static DateTime ResolveNextTime(int minutes)
-    {
-        var now = DateTime.Now;
-        var target = now.Date.AddMinutes(minutes);
-        if (target <= now) target = target.AddDays(1);
-        return target;
-    }
-
     /// <summary>解析 HHMM 字符串为分钟数（0-1439），非法返回 null。</summary>
     public static int? ParseHHMM(string s)
     {
@@ -689,51 +580,17 @@ internal static class CrossRegionController
     }
 
     /// <summary>
-    /// 获取玩家当前所在大区（数据中心）内的全部公共服务器（世界）名称。
-    /// 角色不可用时返回空列表（UI 会回退为手动输入）。
+    /// 狩猎时间表服务器下拉框数据：国服 4 个大区及其服务器，顺序与游戏「跨界传送」窗口一致
+    /// （大区按 陆行鸟 → 莫古力 → 猫小胖 → 豆豆柴，各区内服务器按窗口内从上到下）。
+    /// 数据为固定名单，不再读取角色当前大区——跨区目标可以在任意大区。
     /// </summary>
-    public static List<string> GetCurrentDcWorlds()
-    {
-        var list = new List<string>();
-        try
-        {
-            var dcRowId = 0u;
-            if (Player.Available)
-            {
-                var cw = Player.Object.CurrentWorld;
-                if (cw.RowId != 0) dcRowId = cw.Value.DataCenter.Value.RowId;
-                else
-                {
-                    var hw = Player.Object.HomeWorld;
-                    if (hw.RowId != 0) dcRowId = hw.Value.DataCenter.Value.RowId;
-                }
-            }
-            if (dcRowId == 0) return list;
-
-            foreach (var w in ExcelWorldHelper.GetPublicWorlds(dcRowId))
-            {
-                var name = w.Name.ToString();
-                if (!string.IsNullOrEmpty(name)) list.Add(name);
-            }
-        }
-        catch (Exception e)
-        {
-            PluginLog.Warning($"[AutoHunt] 读取当前大区服务器列表失败: {e.Message}");
-        }
-        return list.OrderBy(x => x).ToList();
-    }
+    public static List<(string Dc, List<string> Worlds)> GetScheduleWorldGroups()
+        => InstanceMapDefaults.DcServers
+            .Select(d => (d.Dc, d.Servers.ToList()))
+            .ToList();
 
     /// <summary>获取角色当前所在服务器（世界）名称，用于流程提示。</summary>
-    public static string GetCurrentWorldName()
-    {
-        try
-        {
-            if (!Player.Available) return "";
-            var cw = Player.Object.CurrentWorld;
-            return cw.RowId != 0 ? cw.Value.Name.ToString() : "";
-        }
-        catch { return ""; }
-    }
+    public static string GetCurrentWorldName() => InstanceController.GetCurrentWorldName();
 
     /// <summary>获取可传送水晶列表（RowId, 显示名），按名称排序。</summary>
     public static List<(uint Id, string Name)> GetTeleportableAetherytes()

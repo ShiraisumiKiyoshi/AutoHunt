@@ -378,18 +378,41 @@ public partial class MainWindow : ConfigWindow
         }
         RowEnd();
 
-        // 指标卡（四张横排，等分宽度）
+        // 指标卡（六张横排，等分宽度；窗口拖窄时自动退化为三列两行，避免标签被裁成省略号）
         var avail = ImGui.GetContentRegionAvail().X;
-        var mw = Math.Max(96f, (avail - 30f) / 4f);
+        const float mGap = 10f;
+        var cols = 6;
+        var mw = (avail - mGap * (cols - 1)) / cols;
+        if (mw < 88f)
+        {
+            cols = 3;
+            mw = (avail - mGap * (cols - 1)) / cols;
+        }
         var online = Conductor.FindNearest() != null;
-        MetricCard(mw, "车头", online, $"{P.Config.Conductors.Count} 人", online ? ColGreen : ColGray);
-        ImGui.SameLine(0, 10);
-        MetricCard(mw, $"本区击杀——{InstanceController.CurrentAreaLabel()}", null,
-            $"{InstanceController.KillCount} / {P.Config.KillsPerInstance}", InstanceController.ZoneCleared ? ColAmber : ColGreen);
-        ImGui.SameLine(0, 10);
-        MetricCard(mw, "副本区", null, $"{InstanceController.CachedCurrentInstance} / {InstanceController.CachedInstanceCount}", ColTxt);
-        ImGui.SameLine(0, 10);
-        MetricCard(mw, "狩猎怪库", null, $"{HuntMobDatabase.RankMap.Count} 只", ColTxt);
+        var worldName = InstanceController.GetCurrentWorldName();
+        var mapName = InstanceController.GetMapName(Svc.ClientState.TerritoryType);
+        // 副本区卡：未识别 / 不分区 / 「当前区号 / 总数」三态，配色随状态变化
+        var lineState = InstanceController.CurrentLineState;
+        var lineCol = lineState switch { 1 => ColTxt, 0 => ColGray, _ => ColAmber };
+        var cards = new (string Label, bool? Online, string Value, uint Color)[]
+        {
+            ("车头", online, $"{P.Config.Conductors.Count} 人", online ? ColGreen : ColGray),
+            ("当前服务器", null, worldName.IsNullOrEmpty() ? "未登录" : worldName, worldName.IsNullOrEmpty() ? ColGray : ColTxt),
+            ("当前地图", null, mapName.IsNullOrEmpty() ? "—" : mapName, mapName.IsNullOrEmpty() ? ColGray : ColTxt),
+            ("副本区", null, InstanceController.CurrentLineLabel(), lineCol),
+            ("本区击杀", null, $"{InstanceController.KillCount} / {P.Config.KillsPerInstance}",
+                InstanceController.ZoneCleared ? ColAmber : ColGreen),
+            ("狩猎怪库", null, $"{HuntMobDatabase.RankMap.Count} 只", ColTxt),
+        };
+        for (var i = 0; i < cards.Length; i++)
+        {
+            if (i > 0)
+            {
+                if (i % cols == 0) ImGui.Dummy(new Vector2(0, 4));
+                else ImGui.SameLine(0, mGap);
+            }
+            MetricCard(mw, cards[i].Label, cards[i].Online, cards[i].Value, cards[i].Color);
+        }
         ImGui.Dummy(new Vector2(0, 8));
 
         // 主按钮 + 幽灵按钮
@@ -614,7 +637,12 @@ public partial class MainWindow : ConfigWindow
         Sect("流程开关");
         RowBegin();
         ToggleRow("插件总开关", "关闭时立即停止所有自动行为并清空操作队列", "##tEnabled", ref P.Config.Enabled);
-        ToggleRow("自动输出（/rotation Manual）", "血量到达阈值后下坐骑并开始输出", "##tAutoAttack", ref P.Config.AutoAttack);
+        ToggleRowWithButton("自动下坐骑", "血量达到阈值后即刻下坐骑，依赖 dr-即刻下坐骑", "##tAutoDismount",
+            ref P.Config.AutoDismount, "测试按钮", HuntController.TestDismount,
+            "关闭时血量到阈值不下坐骑，直接进入输出（骑乘状态无法输出）",
+            "执行一次坐骑命令：用于验收空中按一次能否直接落地");
+        ToggleRow("自动输出（/rotation Manual）", "血量到达阈值后开始输出", "##tAutoAttack", ref P.Config.AutoAttack);
+        ToggleRow("自动躲机制（/vbm ai）", "血量到达阈值后下坐骑输出并自动躲避", "##tAutoDodge", ref P.Config.AutoDodge);
         ToggleRow("包含 B 级狩猎怪", "默认仅锁定 A / S 级（游戏数据表判定，零误判）", "##tIncludeB", ref P.Config.IncludeBRank);
         ToggleRow("启用狩猎怪出生点辅助", "车头坐标命中数据库出生点时，前往出生点等待并监控", "##tSpawn", ref P.Config.UseSpawnPoints);
         if (P.Config.UseSpawnPoints)
@@ -629,32 +657,55 @@ public partial class MainWindow : ConfigWindow
         RowBegin();
         ToggleRow("自动切换副本区", "击杀满后自动切换下一副本区；跨图到达自动切 1 号区", "##tAutoInstance", ref P.Config.AutoInstance);
         RowEnd();
-        ImGui.TextColored(ColSub, "依赖 Daily Routines（DR）插件的「快捷副本区切换」模块（/pdr insc）。");
+        ImGui.TextColored(ColSub, "依赖 Daily Routines 插件的「快捷副本区切换」模块。");
         ImGui.TextColored(ColSub, "击杀数按「地图+副本区」独立统计，换图/换区不清零。");
-        var knownWorld = InstanceController.GetCurrentWorldName();
-        ImGui.TextColored(ColSub,
-            $"已识别（{(knownWorld.IsNullOrEmpty() ? "当前服务器" : knownWorld)}）："
-            + $"有分线 {InstanceController.KnownInstancedCount} 张 / 不分线 {InstanceController.KnownNonInstancedCount} 张"
-            + (InstanceController.KnownWorldCount > 1 ? $"（共 {InstanceController.KnownWorldCount} 个服务器）" : ""));
-        ImGui.TextColored(ColSub, "识别按「服务器 + 地图」分别记录：同一张图在不同大区结论可以不同，"
-            + "不分线地图进图后不再尝试切区，直接寻路。");
-        ImGui.TextColored(ColSub, "已有分区状态（手动 / 自动识别 / 文档默认）的地图不再自动探测；"
-            + "只有状态为空的地图才会在进图时探测一次。");
-        if (GhostButton("##gbResetMaps", IcRefresh, "重置副本地图识别"))
+        ImGui.TextColored(ColSub, "已有分区状态的地图不再自动探测，只有状态为未识别的地图才会在进图时探测一次。");
+
+        var curWorldId = InstanceController.GetCurrentWorldId();
+        var curWorldName = InstanceController.GetCurrentWorldName();
+        if (curWorldName.IsNullOrEmpty()) curWorldName = "未知";
+        var curTerritory = Svc.ClientState.TerritoryType;
+        var curMapName = InstanceController.GetMapName(curTerritory);
+        if (curMapName.IsNullOrEmpty()) curMapName = "未知";
+        ImGui.TextColored(ColSub, $"当前服务器：{curWorldName} (共 {InstanceMapDefaults.Servers.Length}个服务器)");
+        ImGui.TextColored(ColSub, $"当前地图：{curMapName}");
+        var curState = InstanceController.GetEffectiveState(curWorldId, curTerritory);
+        var (curStateText, curStateCol) = curState switch
         {
-            InstanceController.ResetKnownMaps();
+            1 => ("有分区", ColGreen),
+            0 => ("无分区", ColSub),
+            _ => ("未识别", ColAmber),
+        };
+        ImGui.TextColored(ColSub, "当前地图状态：");
+        ImGui.SameLine(0, 0);
+        ImGui.TextColored(curStateCol, curStateText);
+
+        if (GhostButton("##gbResetAllMaps", IcRefresh, "重置全部地图分区"))
+        {
+            InstanceController.ResetAllMapStates();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("清空「自动识别」记录（手动编辑与文档默认值保留），下次进图按文档默认值走");
+            ImGui.SetTooltip("把全部服务器的全部地图分区状态清空为「未识别」\n（手动编辑 / 文档同步 / 自动识别一起清）");
         ImGui.SameLine(0, 8);
-        if (GhostButton("##gbEditMaps", IcFile, "编辑副本地图识别"))
+        if (GhostButton("##gbEditMaps", IcFile, "编辑地图分区状态"))
         {
             editMapOpen = true;
             editMapRequested = true;
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("按「大区 → 服务器 → 地图版本号」手动修改每张地图是否分副本区\n"
-                + "默认值来自腾讯文档《副本地图识别表》，修改立即保存（优先于自动识别）");
+            ImGui.SetTooltip("按「大区 → 服务器 → 版本号」逐张设置是否有副本区（有 / 无 / 重置）\n"
+                + "地图清单来自腾讯文档的「传送列表地图」工作表，默认全部未识别");
+        ImGui.SameLine(0, 8);
+        if (GhostButton("##gbSyncMaps", IcDb, "分区数据同步"))
+        {
+            InstanceController.SyncFromCloud();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("从云端拉取腾讯文档维护的分区数据，整服覆盖：\n"
+                + "文档里有填的地图 = 有分区，该服其余地图 = 无分区\n"
+                + (P.Config.InstanceMapSyncTime.IsNullOrEmpty()
+                    ? "尚未同步过"
+                    : $"上次同步：{P.Config.InstanceMapSyncTime}"));
 
         DrawInstanceMapEditor();
 
@@ -731,7 +782,6 @@ public partial class MainWindow : ConfigWindow
     // ===== 跨区页 =====
 
     private static List<(uint Id, string Name)> cachedAetherytes;
-    private static List<string> cachedDcWorlds;
 
     private static List<(uint Id, string Name)> GetAetherytesCached()
     {
@@ -739,48 +789,36 @@ public partial class MainWindow : ConfigWindow
         return cachedAetherytes;
     }
 
-    private static List<string> GetDcWorldsCached()
-    {
-        cachedDcWorlds ??= CrossRegionController.GetCurrentDcWorlds();
-        return cachedDcWorlds;
-    }
-
     private void DrawCrossPage()
     {
         Sect("跨区流程");
         RowBegin();
         ToggleRow("启用跨区功能",
-            "结束地图击杀满自动触发 →（可选）取消车头 → 解散小队 → 传送城市 → 跨区 → 传送水晶 →（可选）获取车头 →（可选）开招募",
+            "结束地图击杀满自动触发 →（可选）取消车头 → 快捷跨界传送（DR）→ 传送水晶 →（可选）获取车头 →（可选）开招募",
             "##tCross", ref P.Config.CrossRegionEnable);
         ToggleRow("跨区完成后自动获取车头",
             "读取队员招募-怪物狩猎中的招募人并设为车头（已有车头时跳过）",
             "##tCrossFetch", ref P.Config.CrossRegionAutoFetchConductor);
-        ToggleRow("解散小队前自动取消车头",
-            "开启后：解散小队前先取消全部车头；关闭则直接解散小队——均不影响跨区流程",
+        ToggleRow("跨区前自动取消车头",
+            "开启后：跨区前先取消全部车头；关闭则直接跨区——均不影响跨区流程",
             "##tCrossCancel", ref P.Config.CrossRegionAutoCancelConductor);
         ToggleRow("自动开启招募",
             "跨区流程完成后，按「招募」页配置自动创建队员招募",
             "##tCrossPF", ref P.Config.CrossRegionAutoPF);
 
         ImGui.Dummy(new Vector2(0, 4));
-        BoldLabel("跨区前传送到城市");
+        BoldLabel("跨区指令");
         ImGui.SetNextItemWidth(Math.Min(260, ImGui.GetContentRegionAvail().X - RightPad));
-        var cities = CrossRegionController.PreCities;
-        var preIdx = Math.Clamp(P.Config.CrossRegionPreCity, 0, cities.Length - 1);
-        if (ImGui.BeginCombo("##crosspre", cities[preIdx].Name))
+        var travelCmd = P.Config.CrossRegionWorldTravelCommand ?? "";
+        if (ImGui.InputText("##crosstravelcmd", ref travelCmd, 80))
         {
-            for (var i = 0; i < cities.Length; i++)
-            {
-                if (ImGui.Selectable(cities[i].Name, i == preIdx))
-                {
-                    P.Config.CrossRegionPreCity = i;
-                    EzConfig.Save();
-                }
-            }
-            ImGui.EndCombo();
+            P.Config.CrossRegionWorldTravelCommand = travelCmd;
+            EzConfig.Save();
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("只有利姆萨·罗敏萨下层甲板、格里达尼亚新街、乌尔达哈现世回廊这三个地方可以进行跨区操作，默认格里达尼亚新街");
+            ImGui.SetTooltip("跨区时执行的指令，服务器名会自动接在其后（如 /pdr worldtravel 拉诺西亚）；Daily Routines 指令语法变化时可在此修改");
+        if (!string.Equals(travelCmd, CrossRegionController.DefaultWorldTravelCommand, StringComparison.Ordinal))
+            ImGui.TextColored(ColAmber, $"已自定义跨区指令（默认 {CrossRegionController.DefaultWorldTravelCommand}）");
 
         ImGui.Dummy(new Vector2(0, 6));
         BoldLabel("跨区后传送到水晶");
@@ -791,7 +829,7 @@ public partial class MainWindow : ConfigWindow
         ImGui.Dummy(new Vector2(0, 6));
         BoldLabel("结束地图");
         DrawEndMapCombo("##crossend", P.Config.CrossRegionEndAetheryteId,
-            "跨区自动触发的地图；当前地图与所选地图相同且击杀满时自动触发跨区（与「解散小队前自动取消车头」开关无关），按地图名称选择",
+            "跨区自动触发的地图；当前地图与所选地图相同且击杀满时自动触发跨区（与「跨区前自动取消车头」开关无关），按地图名称选择",
             v => { P.Config.CrossRegionEndAetheryteId = v; EzConfig.Save(); });
         if (P.Config.CrossRegionEnable && P.Config.CrossRegionEndAetheryteId == 0)
             ImGui.TextColored(ColAmber, "未选择结束地图，击杀满后不会自动触发跨区");
@@ -800,7 +838,7 @@ public partial class MainWindow : ConfigWindow
         // 狩猎时间表
         Sect("狩猎时间表 — 最近车次前 30 分钟内自动跨区，其余时间等待");
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("结束地图击杀满或手动取消全部车头后触发：若本地时间处于某车次前 30 分钟内，立即跨往该车次对应的服务器；否则等待最近车次进入前 30 分钟窗口再跨区（例：本地 18:31，19:00 车次满足条件）。服务器列表为当前角色所在大区内的全部服务器");
+            ImGui.SetTooltip("结束地图击杀满或手动取消全部车头后触发：若本地时间处于某车次前 30 分钟内，立即跨往该车次对应的服务器；否则等待最近车次进入前 30 分钟窗口再跨区（例：本地 18:31，19:00 车次满足条件）。服务器列表为国服四大区的全部服务器，顺序与游戏「跨界传送」窗口一致");
         var schedule = P.Config.CrossRegionSchedule;
         var nextMinutes = GetNextScheduleMinutes();
         for (var i = 0; i < schedule.Count; i++)
@@ -822,6 +860,15 @@ public partial class MainWindow : ConfigWindow
         ImGui.Dummy(new Vector2(0, 2));
         if (GhostButton("##gbAddSched", IcPlus, "添加时间表行"))
             P.Config.CrossRegionSchedule.Add(new CrossRegionScheduleEntry());
+    }
+
+    /// <summary>服务器名 → 所属大区（用于下拉框显示「服务器（大区）」）。找不到返回空串。</summary>
+    private static string FindWorldDc(List<(string Dc, List<string> Worlds)> groups, string world)
+    {
+        if (string.IsNullOrEmpty(world)) return "";
+        foreach (var (dc, worlds) in groups)
+            if (worlds.Contains(world)) return dc;
+        return "";
     }
 
     private bool scheduleDeleted;
@@ -854,21 +901,19 @@ public partial class MainWindow : ConfigWindow
         ImGui.TextColored(isNext ? ColGreen : ColSub, "→");
         ImGui.SameLine(0, 8);
         ImGui.SetNextItemWidth(Math.Max(80, avail - 64 - 16 - 16 - delW - 16));
-        var dcWorlds = GetDcWorldsCached();
-        var comboLabel = string.IsNullOrEmpty(e.World) ? "请选择服务器" : e.World;
-        if (dcWorlds.Count == 0 && !string.IsNullOrEmpty(e.World)) comboLabel += "（当前大区列表不可用）";
+        var groups = CrossRegionController.GetScheduleWorldGroups();
+        var worldDc = FindWorldDc(groups, e.World);
+        var comboLabel = string.IsNullOrEmpty(e.World)
+            ? "请选择服务器"
+            : string.IsNullOrEmpty(worldDc) ? e.World : $"{e.World}（{worldDc}）";
         if (ImGui.BeginCombo($"##dc{id}", comboLabel))
         {
-            if (dcWorlds.Count == 0)
+            foreach (var (dc, worlds) in groups)
             {
-                ImGui.TextDisabled("无法读取当前大区的服务器列表");
-                ImGui.TextDisabled("请登录角色后再编辑时间表");
-            }
-            else
-            {
-                foreach (var w2 in dcWorlds)
+                ImGui.TextDisabled($"— {dc} —");
+                foreach (var w2 in worlds)
                 {
-                    if (ImGui.Selectable(w2, w2 == e.World))
+                    if (ImGui.Selectable($"{w2}##{dc}_{w2}", w2 == e.World))
                     {
                         e.World = w2;
                         EzConfig.Save();
@@ -877,8 +922,8 @@ public partial class MainWindow : ConfigWindow
             }
             ImGui.EndCombo();
         }
-        if (dcWorlds.Count > 0 && ImGui.IsItemHovered())
-            ImGui.SetTooltip("服务器列表取自角色当前所在大区；切换大区后重新打开本页面，列表会随之更新");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("国服四大区的全部服务器，顺序与游戏「跨界传送」窗口一致（跨区时把服务器名交给 DR 快捷跨界传送）");
 
         ImGui.SameLine(0, 8);
         if (GhostButton($"##del{id}", IcX, "删除", warn: true))
@@ -1016,6 +1061,12 @@ public partial class MainWindow : ConfigWindow
         if (ImGui.InputText("开始输出命令", ref P.Config.RotationStartCommand, 128)) EzConfig.Save();
         ImGui.SetNextItemWidth(Math.Min(300, ImGui.GetContentRegionAvail().X - RightPad));
         if (ImGui.InputText("停止输出命令", ref P.Config.RotationStopCommand, 128)) EzConfig.Save();
+        ImGui.SetNextItemWidth(Math.Min(300, ImGui.GetContentRegionAvail().X - RightPad));
+        if (ImGui.InputText("开启AI命令", ref P.Config.AiStartCommand, 128)) EzConfig.Save();
+        ImGui.SetNextItemWidth(Math.Min(300, ImGui.GetContentRegionAvail().X - RightPad));
+        if (ImGui.InputText("关闭AI命令", ref P.Config.AiStopCommand, 128)) EzConfig.Save();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("「自动躲机制」开启时执行：开始输出后发开启AI命令，停止输出/插件关闭时发关闭AI命令（Boss Mod 的 /vbm ai on|off）");
         RowEnd();
 
         Sect("数据");
@@ -1030,6 +1081,23 @@ public partial class MainWindow : ConfigWindow
             ImGui.SameLine(0, 8);
             ImGui.TextColored(ColSub, feature);
         }
+
+        // Daily Routines 三个功能模块：直接给启用/关闭按钮（/pdr load|unload <模块内部名称>）
+        var drOk = DependencyChecker.DrInstalled;
+        foreach (var m in DependencyChecker.DrModules)
+        {
+            ImGui.TextColored(drOk ? ColGreen : ColRed, $"{(drOk ? "√" : "×")} {m.Label}");
+            ImGui.SameLine(0, 12);
+            if (GhostButton("##drOn" + m.InternalName, IcPlay, "启用"))
+                DependencyChecker.SetDrModule(m, true);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip($"/pdr load {m.InternalName}");
+            ImGui.SameLine(0, 8);
+            if (GhostButton("##drOff" + m.InternalName, IcStop, "关闭"))
+                DependencyChecker.SetDrModule(m, false);
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip($"/pdr unload {m.InternalName}");
+        }
+        if (!drOk)
+            ImGui.TextColored(ColSub, "未检测到 Daily Routines（DR），上方三个模块按钮不可用；安装并启用 DR 后重开本页面即可。");
         RowEnd();
     }
 
@@ -1409,6 +1477,44 @@ public partial class MainWindow : ConfigWindow
         {
             ImGui.TextColored(ColSub, sub);
             ImGui.Dummy(new Vector2(0, 4)); // 开关行之间留出间隔，避免相互挨着
+        }
+    }
+
+    /// <summary>带右侧附加按钮的 toggle 行：按钮紧贴开关左侧，用于「自动下坐骑 + 测试按钮」这类组合。</summary>
+    private void ToggleRowWithButton(string label, string sub, string id, ref bool value,
+        string buttonLabel, System.Action onClick, string tooltip = null, string buttonTooltip = null)
+    {
+        var x0 = ImGui.GetCursorPosX();
+        var avail = ImGui.GetContentRegionAvail().X;
+        var labelW = ImGui.CalcTextSize(label).X;
+        var switchW = ImGui.GetFrameHeight() * 0.72f * 1.8f;
+        var btnW = ImGui.CalcTextSize(buttonLabel).X + 26f;
+        ImGui.TextUnformatted(label);
+
+        if (labelW + 16 + btnW + 8 + switchW + RightPad <= avail)
+        {
+            ImGui.SameLine(0, Math.Max(8, avail - labelW - btnW - 8 - switchW - RightPad));
+        }
+        else
+        {
+            ImGui.SetCursorPosX(x0 + Math.Max(0, avail - btnW - 8 - switchW - RightPad));
+        }
+
+        if (GhostButton(id + "Test", "", buttonLabel)) onClick();
+        if (buttonTooltip != null && ImGui.IsItemHovered()) ImGui.SetTooltip(buttonTooltip);
+
+        ImGui.SameLine(0, 8);
+        var v = DrawSwitch(id, value);
+        if (v != value)
+        {
+            value = v;
+            EzConfig.Save();
+        }
+        if (tooltip != null && ImGui.IsItemHovered()) ImGui.SetTooltip(tooltip);
+        if (sub != null)
+        {
+            ImGui.TextColored(ColSub, sub);
+            ImGui.Dummy(new Vector2(0, 4));
         }
     }
 

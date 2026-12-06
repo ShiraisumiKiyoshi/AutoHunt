@@ -9,7 +9,7 @@ public static unsafe class TaskMount
     public static void EnqueueIfEnabled()
     {
         if (!P.Config.UseMount) return;
-        P.TaskManager.Enqueue(() => !S.LifestreamIPC.GetIsBusy() && IsScreenReady() && Player.Interactable, "等待玩家就绪");
+        P.TaskManager.Enqueue(() => IsScreenReady() && Player.Interactable, "等待玩家就绪");
         P.TaskManager.Enqueue(MountIfCan);
     }
 
@@ -37,8 +37,7 @@ public static unsafe class TaskMount
         // 会被误判为禁骑而永久放弃上马（表现为切区后不上坐骑、寻路原地发呆）。
         if (!Player.Interactable || Player.IsAnimationLocked
             || Svc.Condition[ConditionFlag.BetweenAreas] || Svc.Condition[ConditionFlag.BetweenAreas51]
-            || Svc.Condition[ConditionFlag.MountOrOrnamentTransition]
-            || (S.LifestreamIPC?.GetIsBusy() ?? false))
+            || Svc.Condition[ConditionFlag.MountOrOrnamentTransition])
         {
             return false;
         }

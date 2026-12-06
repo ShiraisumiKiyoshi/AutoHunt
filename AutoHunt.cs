@@ -42,6 +42,7 @@ public unsafe class AutoHunt : IDalamudPlugin
         EzConfig.Migrate<Config>();
         Config = EzConfig.Init<Config>();
         Config.MigrateLegacyConductor();
+        Config.MigrateAiCommands();
         EzConfigGui.Init(new PluginUI.MainWindow());
         EzConfigGui.Window.RespectCloseHotkey = false;
         EzConfigGui.WindowSystem.AddWindow(new PluginUI.FloatingWindow());
@@ -195,7 +196,7 @@ public unsafe class AutoHunt : IDalamudPlugin
 
             if (!Player.Available) return;
             // IPC 服务未就绪（初始化失败/热重载竞态）时跳过本轮，避免 NullReferenceException
-            if (S.LifestreamIPC == null || S.TeleporterIPC == null || S.VnavmeshIPC == null) return;
+            if (S.TeleporterIPC == null || S.VnavmeshIPC == null) return;
 
             // 记录移动状态（用于传送门控）
             IsMoving = Player.Position != LastPosition;
@@ -271,10 +272,7 @@ public unsafe class AutoHunt : IDalamudPlugin
                 if (aetheryteId == 0) return;
                 if (!S.TeleporterIPC.TryTeleport(aetheryteId, 0))
                 {
-                    if (!S.LifestreamIPC.TryTeleport(aetheryteId))
-                    {
-                        NativeTeleport(aetheryteId);
-                    }
+                    NativeTeleport(aetheryteId);
                 }
             }
         }

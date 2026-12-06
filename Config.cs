@@ -1,6 +1,6 @@
 namespace AutoHunt;
 
-public class Config : IEzConfig
+public class Config
 {
     /// <summary>插件总开关</summary>
     public bool Enabled = false; // 默认关闭：启动游戏后需手动开启总开关
@@ -25,8 +25,15 @@ public class Config : IEzConfig
     /// <summary>悬浮窗屏幕位置 Y（-1=默认位置）</summary>
     public float FloatingWindowY = -1f;
 
+    /// <summary>自动下坐骑：血量到达阈值后即刻下坐骑（依赖 DR 的「即刻下坐骑」模块，单次按键即可落地）</summary>
+    public bool AutoDismount = true;
+
     /// <summary>自动输出</summary>
     public bool AutoAttack = true;
+
+    /// <summary>自动躲机制：进入输出阶段后在「开始输出命令」之后再执行一次开启 AI 的命令
+    ///（Boss Mod 的 /vbm ai on），停止输出时执行关闭 AI 的命令（/vbm ai off）</summary>
+    public bool AutoDodge = false;
 
     /// <summary>将 B 级狩猎怪也作为目标（默认仅 A/S 级，狩猎车场景 B 级常驻刷新易误选）</summary>
     public bool IncludeBRank = false;
@@ -42,18 +49,36 @@ public class Config : IEzConfig
 
     /// <summary>已确认存在分线的地图，按「服务器 World RowId → 地图 TerritoryType 列表」记录
     /// （同一张图在不同大区/服务器结论不同，例如晨曦王座-遗产之地有分线、伊修加德-遗产之地没有）。
-    /// 持久化学习来源：原生读到过非 0 区号 / Lifestream 已知多区 / DR 切换成功。</summary>
+    /// 持久化学习来源：原生读到过非 0 区号 / DR 切换成功。</summary>
     public Dictionary<uint, List<uint>> KnownInstancedByWorld = new();
 
     /// <summary>已确认不存在分线的地图，按「服务器 World RowId → 地图 TerritoryType 列表」记录。
     /// 这些地图在该服务器上不再尝试切区，直接寻路。</summary>
     public Dictionary<uint, List<uint>> KnownNonInstancedByWorld = new();
 
-    /// <summary>手动编辑的副本地图分区情况（「编辑副本地图识别」弹窗）：
+    /// <summary>手动编辑的地图分区状态（「编辑地图分区状态」弹窗）：
     /// 服务器 World RowId → (地图 TerritoryType → 1=有分区 / 0=无分区)。
-    /// 手动值优先级最高：有记录时自动识别不再改写，也不被「重置副本地图识别」清掉。
-    /// 未出现在本字典里的地图走自动识别 / 腾讯文档默认表 / 未识别。</summary>
+    /// 手动值优先级最高：有记录时自动识别与文档同步都不再改写。
+    /// 未出现在本字典里的地图走文档同步 / 自动识别 / 未识别。</summary>
     public Dictionary<uint, Dictionary<uint, int>> ManualInstanceState = new();
+
+    /// <summary>从云端同步下来的地图分区状态快照（整服覆盖）：
+    /// 服务器 World RowId → 该服「有分区」的地图 TerritoryType 列表。
+    /// 出现过在本字典里的服务器，其全部地图都有确定值——集合内=有分区，集合外=无分区；
+    /// 未出现过的服务器 = 还没同步过，仍按自动识别 / 未识别处理。
+    /// 优先级低于手动编辑、高于自动识别。</summary>
+    public Dictionary<uint, List<uint>> SyncedLineCapableByWorld = new();
+
+    /// <summary>被手动「重置」为未识别的地图（弹窗操作列的重置按钮）：
+    /// 服务器 World RowId → 地图 TerritoryType 列表。优先级最高，命中即显示未识别，
+    /// 之后重新点「有 / 无」会把它从这里移除。</summary>
+    public Dictionary<uint, List<uint>> ForcedUnknownMaps = new();
+
+    /// <summary>分区数据同步地址（返回 {"servers":[{"world":"拉诺西亚","lineCapable":["遗产之地"]}]}）。</summary>
+    public string InstanceMapSyncUrl = "https://autohunt-stats-board.app.workbuddy.host/api/instance-maps?sharecode=RTJN6YIVX2";
+
+    /// <summary>最近一次分区数据同步的时间（成功时写入，仅用于界面显示）。</summary>
+    public string InstanceMapSyncTime = "";
 
     /// <summary>上坐骑（vnavmesh 寻路前）</summary>
     public bool UseMount = true;
@@ -91,6 +116,12 @@ public class Config : IEzConfig
     /// <summary>停止输出的命令</summary>
     public string RotationStopCommand = "/rotation off";
 
+    /// <summary>开启 AI 躲避的命令（仅「自动躲机制」开启时执行，需在开始输出命令之后）</summary>
+    public string AiStartCommand = "/vbm ai on";
+
+    /// <summary>关闭 AI 躲避的命令（仅实际开过 AI 时执行，需在停止输出命令之后）</summary>
+    public string AiStopCommand = "/vbm ai off";
+
     // ===== 招募（队员招募） =====
 
     /// <summary>启用一键创建队员招募按钮（设置窗口顶部按钮）</summary>
@@ -107,8 +138,9 @@ public class Config : IEzConfig
     /// <summary>启用跨区功能（结束地图击杀满或手动取消全部车头时自动跨区）</summary>
     public bool CrossRegionEnable = false;
 
-    /// <summary>跨区前传送到的城市：0=格里达尼亚新街（默认）1=利姆萨·罗敏萨下层甲板 2=乌尔达哈现世回廊</summary>
-    public int CrossRegionPreCity = 0;
+    /// <summary>跨区时执行的指令（服务器名会接在其后）。默认 DR 快捷跨界传送 /pdr worldtravel，
+    /// 若 DR 指令语法变化可在此自行修改，无需等插件更新。</summary>
+    public string CrossRegionWorldTravelCommand = "/pdr worldtravel";
 
     /// <summary>跨区后传送到的水晶 ID（Aetheryte RowId），0 表示不传送</summary>
     public uint CrossRegionPostAetheryteId = 0;
@@ -116,7 +148,7 @@ public class Config : IEzConfig
     /// <summary>跨区完成后自动获取车头（读取队员招募-怪物狩猎中的招募人并设为车头）</summary>
     public bool CrossRegionAutoFetchConductor = false;
 
-    /// <summary>解散小队前自动取消车头（跨区流程内的可选步骤；结束地图击杀满自动触发跨区与此开关无关）</summary>
+    /// <summary>跨区前自动取消车头（跨区流程内的可选步骤；结束地图击杀满自动触发跨区与此开关无关）</summary>
     public bool CrossRegionAutoCancelConductor = false;
 
     /// <summary>结束地图水晶 ID（Aetheryte RowId），0=未选择（击杀满后不会自动触发跨区）</summary>
@@ -144,6 +176,35 @@ public class Config : IEzConfig
         }
         ConductorName = "";
         ConductorWorldId = 0;
+    }
+
+    /// <summary>
+    /// AI 躲避命令迁移：早期版本把 Boss Mod 的指令误写成 /bmrai，已保存的配置里会残留旧值
+    /// （改默认值不会覆盖已存在的字段），启动时纠正为 /vbm ai on|off。
+    /// 只改这两个历史错误值，用户自己填过的其他命令不动。
+    /// </summary>
+    public void MigrateAiCommands()
+    {
+        var changed = false;
+        if (IsLegacyAiCommand(AiStartCommand))
+        {
+            AiStartCommand = "/vbm ai on";
+            changed = true;
+        }
+        if (IsLegacyAiCommand(AiStopCommand))
+        {
+            AiStopCommand = "/vbm ai off";
+            changed = true;
+        }
+        if (!changed) return;
+        EzConfig.Save();
+        PluginLog.Information("[AutoHunt] 旧版 AI 躲避命令 /bmrai 已纠正为 /vbm ai on|off");
+    }
+
+    private static bool IsLegacyAiCommand(string cmd)
+    {
+        var s = (cmd ?? "").Trim();
+        return s.Length == 0 || s.StartsWith("/bmrai", StringComparison.OrdinalIgnoreCase);
     }
 }
 

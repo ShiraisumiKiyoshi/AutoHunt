@@ -10,8 +10,8 @@ namespace AutoHunt;
 /// 简化后核心逻辑：
 /// 1. 收到坐标 → 判断传送/直接寻路
 /// 2. 到达坐标区域 → 选中狩猎怪（必须是狩猎怪）→ 若未找到则跟随队友直到选中
-/// 3. 怪物血量 < 70% → 下坐骑 → /rotation Manual
-/// 4. 怪物死亡 → /rotation off → 回到 Idle 等待下一个坐标
+/// 3. 怪物血量 ≤ 阈值 → 即刻下坐骑（单次按键）→ /rotation Manual →（可选）/vbm ai on
+/// 4. 怪物死亡 → /rotation off（+ 可选 /vbm ai off）→ 回到 Idle 等待下一个坐标
 /// </summary>
 internal static unsafe class HuntController
 {
@@ -24,8 +24,7 @@ internal static unsafe class HuntController
         Arrived,        // 到达坐标，准备选怪
         Targeting,      // 寻找并选中狩猎怪
         Attacking,      // 已选中，等待血量下降到阈值
-        Descending,     // 血量达标，正在下降到地面（飞行悬停 → 地面）
-        Dismounting,    // 已到地面，正在下坐骑
+        Dismounting,    // 血量达标，正在即刻下坐骑（单次按键）
         Outputting,     // 执行 /rotation Manual 输出中
         Finished,       // 怪物死亡，停止输出，回到 Idle
     }
@@ -49,6 +48,10 @@ internal static unsafe class HuntController
     public static TargetPosition? CurrentPendingTarget => pendingTarget ?? queuedTarget;
 
     private static bool navRefined = false; // 导航目的地已精化为怪物真实坐标（一次性）
+
+    /// <summary>本轮是否已开启 Boss Mod AI 躲避（只有开过才需要关，避免重复刷指令）</summary>
+    private static bool aiDodgeActive;
+
     private static DateTime stateStartTime = DateTime.MinValue;
     private static Vector3 lastNavDest = Vector3.Zero;
     private static bool navStarted = false;
@@ -61,9 +64,9 @@ internal static unsafe class HuntController
     private static DateTime lastPreciseRetry = DateTime.MinValue;
 
     // 下坐骑状态
-    private static bool dismountPending = false;
     private static DateTime dismountStartTime = DateTime.MinValue;
     private static bool dismountWarned = false; // 下坐骑受阻提示只发一次
+    private static bool dismountRetryFallback = false; // 即刻下坐骑没生效，已回退连续按键
 
     // 上坐骑受阻（区域禁止骑乘等确认无法上马的情况），寻路阶段不再重试
     private static bool mountBlocked = false;
@@ -88,7 +91,7 @@ internal static unsafe class HuntController
         // 以及重启流程后因怪被挤出对象表找不到而超时停止。
         // 导航/上马阶段同样过滤：车头会随怪物游走反复播报同一只怪，
         // 不过滤的话每次播报都会重置导航、把角色拽向怪物新位置（表现为始终跟随怪物）。
-        if ((CurrentState == State.Attacking || CurrentState == State.Descending
+        if ((CurrentState == State.Attacking
                 || CurrentState == State.Dismounting || CurrentState == State.Outputting
                 || CurrentState == State.Navigating || CurrentState == State.Mounting)
             && pendingTarget != null
@@ -102,7 +105,7 @@ internal static unsafe class HuntController
         // 车头可能提前发送下一个坐标：当前目标仍存活（或战斗中无法确认死亡）时，
         // 缓存新坐标，保持当前输出与站位；怪物死亡（Finished）后再停止输出并执行新坐标。
         // 仅当目标确认已死亡（或丢失且已脱战）时才立即切换，行为与旧版一致。
-        if (CurrentState == State.Attacking || CurrentState == State.Descending
+        if (CurrentState == State.Attacking
             || CurrentState == State.Dismounting || CurrentState == State.Outputting)
         {
             var cur = GetValidTarget();
@@ -121,7 +124,7 @@ internal static unsafe class HuntController
         }
 
         // 如果正在输出中，先停止（当前怪已确认死亡，车头发新坐标 = 换目标）
-        if (CurrentState == State.Outputting || CurrentState == State.Attacking || CurrentState == State.Dismounting || CurrentState == State.Descending)
+        if (CurrentState == State.Outputting || CurrentState == State.Attacking || CurrentState == State.Dismounting)
         {
             StopOutput();
         }
@@ -132,8 +135,8 @@ internal static unsafe class HuntController
         navStarted = false;
         notifiedNoHunt = false;
         mountBlocked = false;
-        dismountPending = false;
         dismountWarned = false;
+        dismountRetryFallback = false;
         preciseStarted = false;
         preciseDest = Vector3.Zero;
         lastTargetId = 0;
@@ -260,10 +263,6 @@ internal static unsafe class HuntController
 
             case State.Attacking:
                 UpdateAttacking();
-                break;
-
-            case State.Descending:
-                UpdateDescending();
                 break;
 
             case State.Dismounting:
@@ -807,160 +806,41 @@ internal static unsafe class HuntController
         // 保证目标始终在可选中/可输出范围内）。
         HoverFollow(target);
 
-        // 血量低于阈值 → 下坐骑准备输出
+        // 血量低于阈值 →（可选）即刻下坐骑 →（可选）自动输出 →（可选）自动躲机制
         if (CurrentTargetHpPercent <= P.Config.DismountHpPercent)
         {
-            if (Player.Mounted && P.Config.AutoAttack)
+            if (Player.Mounted && P.Config.AutoDismount)
             {
-                // 立即停止自身寻路：下坐骑阶段不允许自身移动指令干扰
-                // （飞行中按坐骑键触发自动降落，任何移动输入都会打断降落）
+                // 立即停止自身寻路：下坐骑阶段不允许任何自身移动指令干扰
                 S.VnavmeshIPC.StopPath();
-                float heightDiff = Math.Abs(Player.Position.Y - target.Position.Y);
-                if (Player.CanFly && heightDiff > 5f)
-                {
-                    CurrentState = State.Descending;
-                    stateStartTime = DateTime.Now;
-                    navStarted = false;
-                    Notify.Info($"目标血量 {CurrentTargetHpPercent:0}% ≤ {P.Config.DismountHpPercent:0}%，正在下降到地面…");
-                }
-                else
-                {
-                    // 已在地面或不可飞行，直接下坐骑
-                    CurrentState = State.Dismounting;
-                    dismountPending = true;
-                    dismountStartTime = DateTime.Now;
-                    dismountWarned = false;
-                    Notify.Info($"目标血量 {CurrentTargetHpPercent:0}% ≤ {P.Config.DismountHpPercent:0}%，正在下坐骑…");
-                }
+                dismountStartTime = DateTime.Now;
+                dismountWarned = false;
+                dismountRetryFallback = false;
+                // DR「即刻下坐骑」：空中只按一次坐骑键即可直接落地并解除坐骑，无需下降阶段
+                PressMountKey();
+                Notify.Info($"目标血量 {CurrentTargetHpPercent:0}% ≤ {P.Config.DismountHpPercent:0}%，即刻下坐骑…");
+                CurrentState = State.Dismounting;
             }
             else
             {
-                // 没骑乘或没开自动攻击，直接进入输出
+                // 没骑乘或没开自动下坐骑，直接进入输出
                 CurrentState = State.Outputting;
                 StartOutput();
             }
         }
     }
 
-    /// <summary>
-    /// 下降阶段：从飞行悬停高度（ZOffset）下降到目标怪地面位置。
-    /// 使用 vnavmesh IPC 寻路到 (mob.X, mob.Y, mob.Z)，到地后转入 Dismounting。
-    /// </summary>
-    private static void UpdateDescending()
-    {
-        var target = GetValidTarget();
-
-        // 目标死亡 → 无需下降，直接结束
-        if (target != null && target.IsDead)
-        {
-            S.VnavmeshIPC.StopPath();
-            OnMobKilled();
-            StopOutput();
-            CurrentState = State.Finished;
-            stateStartTime = DateTime.Now;
-            return;
-        }
-
-        Vector3 groundDest;
-        if (target != null)
-        {
-            TrackTarget(target);
-            groundDest = target.Position;
-        }
-        else
-        {
-            // 目标丢失：按最后记录的位置继续下降，同时尝试重新选中
-            if (targetLostSince == DateTime.MinValue)
-            {
-                targetLostSince = DateTime.Now;
-                Dbg.Log(" 下降阶段目标丢失，按最后位置继续下降并尝试重新选中…");
-            }
-            TryRetarget();
-            if (lastTargetPos != Vector3.Zero)
-            {
-                groundDest = lastTargetPos;
-            }
-            else
-            {
-                // 从未记录过位置（理论不会发生）：跳过下降直接下坐骑
-                S.VnavmeshIPC.StopPath();
-                CurrentState = State.Dismounting;
-                dismountPending = true;
-                dismountStartTime = DateTime.Now;
-                dismountWarned = false;
-                navStarted = false;
-                return;
-            }
-        }
-        float distY = Math.Abs(Player.Position.Y - groundDest.Y);
-        float distXZ = Vector2.Distance(
-            new Vector2(Player.Position.X, Player.Position.Z),
-            new Vector2(groundDest.X, groundDest.Z));
-
-        if (!navStarted)
-        {
-            navStarted = true;
-            S.VnavmeshIPC.StopPath();
-            S.VnavmeshIPC.TryPathfindAndMoveTo(groundDest, Player.CanFly);
-            lastPreciseRetry = DateTime.Now;
-            Dbg.Log($" 开始下降到地面: {groundDest} (当前 Y={Player.Position.Y:0.0}, 目标 Y={groundDest.Y:0.0})");
-        }
-
-        bool running = S.VnavmeshIPC.GetPathIsRunning();
-        bool finding = S.VnavmeshIPC.GetPathfindInProgress();
-
-        // 已贴地 → 进入下坐骑。
-        // 只要脱离飞行状态（InFlight=false，飞行坐骑已真正落地）即可，
-        // 不再要求横向距离 <15m：BossMod 等躲避插件会在骑乘状态拖着角色横向移动，
-        // 旧判定（distXZ < 15m）在躲避期间永远无法满足，只能干等超时。
-        bool grounded = !Svc.Condition[ConditionFlag.InFlight];
-        if (grounded || (distXZ < 15f && distY < 1.5f))
-        {
-            S.VnavmeshIPC.StopPath();
-            CurrentState = State.Dismounting;
-            dismountPending = true;
-            dismountStartTime = DateTime.Now;
-            dismountWarned = false;
-            navStarted = false;
-            Dbg.Log($" 已下降到地面 (Y={Player.Position.Y:0.0})，开始下坐骑");
-            return;
-        }
-
-        // 路径中断且未到地 → 3 秒重试
-        if (!running && !finding && (DateTime.Now - lastPreciseRetry).TotalSeconds > 3)
-        {
-            S.VnavmeshIPC.TryPathfindAndMoveTo(groundDest, Player.CanFly);
-            lastPreciseRetry = DateTime.Now;
-            Dbg.Log($" 重试下降寻路 (distY={distY:0.0}m, distXZ={distXZ:0.0}m)");
-        }
-
-        // 超时 15 秒：强制进入下坐骑（可能在地面附近卡住）
-        if ((DateTime.Now - stateStartTime).TotalSeconds > 15)
-        {
-            S.VnavmeshIPC.StopPath();
-            CurrentState = State.Dismounting;
-            dismountPending = true;
-            dismountStartTime = DateTime.Now;
-            dismountWarned = false;
-            navStarted = false;
-            Notify.Info("下降超时，强制下坐骑…");
-        }
-    }
-
-    /// <summary>下坐骑流程。
-    /// FFXIV 机制：飞行中按坐骑键只触发「自动降落」，落地后需再按一次才真正下坐骑。
-    /// 因此持续按坐骑键：飞行中第一下触发降落，落地后下一击完成下坐骑。
-    /// BossMod 等躲避插件会在骑乘状态下移动角色躲避技能，反复打断自动降落/下坐骑——
-    /// 旧版 15 秒超时后带着坐骑直接开始输出（骑乘状态无法输出，等于整个循环废掉）。
-    /// 现改为：每 0.5 秒重试一次，持续清掉残留寻路，绝不带着坐骑进入输出阶段，
-    /// 一直重试到真正下坐骑、目标死亡，或 60 秒极端兜底放弃为止。
+    /// <summary>下坐骑流程（单次按键）。
+    /// 依赖 Daily Routines 的「即刻下坐骑」模块：空中只按一次坐骑键即可直接落地并解除坐骑，
+    /// 因此进入本阶段时只按一次，不再做每 0.5 秒的连续按键。
+    /// 若 5 秒后仍在骑乘状态（模块未启用/未安装/被其他插件打断），回退到连续按键重试，
+    /// 保证流程不会卡在骑乘状态（骑乘状态无法输出）。
     /// </summary>
     private static void UpdateDismounting()
     {
         if (!Player.Mounted)
         {
-            // 下坐骑成功
-            dismountPending = false;
+            // 下坐骑成功 → 输出
             CurrentState = State.Outputting;
             StartOutput();
             return;
@@ -978,36 +858,34 @@ internal static unsafe class HuntController
             return;
         }
 
-        // 持续清掉残留/被复活的寻路路径：下坐骑阶段不允许任何自身移动指令
-        // （飞行中任何移动输入都会打断自动降落）
-        if (EzThrottler.Throttle("WYHuntDismountStopNav", 1000))
-            S.VnavmeshIPC.StopPath();
-
-        // 每 0.5 秒按一次坐骑键（避开动画锁）：
-        // 飞行中 → 触发自动降落；已落地 → 真正下坐骑（地面移动中也可下坐骑）。
-        // 躲避插件打断降落后下一次按键会重新触发，读到技能间隙即可成功。
-        if (EzThrottler.Throttle("WYHuntDismount", 500) && !Player.IsAnimationLocked)
-        {
-            var am = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
-            if (am != null && am->GetActionStatus(FFXIVClientStructs.FFXIV.Client.Game.ActionType.GeneralAction, 9) == 0)
-            {
-                am->UseAction(FFXIVClientStructs.FFXIV.Client.Game.ActionType.GeneralAction, 9);
-            }
-            else
-            {
-                // 官方命令表无 /dismount；/mount 在骑乘中执行即为解散坐骑
-                Chat.ExecuteCommand("/mount");
-            }
-        }
-
         double elapsed = (DateTime.Now - dismountStartTime).TotalSeconds;
 
-        // 15 秒提示一次（可能正被躲避插件持续控制移动），但绝不放弃
-        if (elapsed > 15 && !dismountWarned)
+        // 即刻下坐骑应一次到位；迟迟没下去说明模块没生效 → 回退连续按键
+        if (!dismountRetryFallback && elapsed > 5)
         {
-            dismountWarned = true;
-            Notify.Info("下坐骑被持续打断（躲避插件正在控制角色移动），继续重试直到成功…");
+            dismountRetryFallback = true;
+            dismountWarned = false;
+            Notify.Info("即刻下坐骑未在 5 秒内生效（请确认 Daily Routines 的「即刻下坐骑」模块已启用），改为连续按键重试…");
         }
+
+        if (dismountRetryFallback)
+        {
+            // 持续清掉残留/被复活的寻路路径（任何移动输入都会打断自动降落）
+            if (EzThrottler.Throttle("WYHuntDismountStopNav", 1000))
+                S.VnavmeshIPC.StopPath();
+
+            // 每 0.5 秒按一次坐骑键（避开动画锁）
+            if (EzThrottler.Throttle("WYHuntDismount", 500) && !Player.IsAnimationLocked)
+                PressMountKey();
+
+            // 15 秒提示一次（可能正被躲避插件持续控制移动），但绝不放弃
+            if (elapsed > 15 && !dismountWarned)
+            {
+                dismountWarned = true;
+                Notify.Info("下坐骑被持续打断（躲避插件正在控制角色移动），继续重试直到成功…");
+            }
+        }
+
         if (P.Config.Debug && elapsed > 15 && EzThrottler.Throttle("WYHuntDismountDbg", 5000))
         {
             Dbg.Log($" 下坐骑重试中: InFlight={Svc.Condition[ConditionFlag.InFlight]}, Pos=({Player.Position.X:0.0}, {Player.Position.Y:0.0}, {Player.Position.Z:0.0})");
@@ -1022,6 +900,39 @@ internal static unsafe class HuntController
             CurrentState = State.Finished;
             stateStartTime = DateTime.Now;
         }
+    }
+
+    /// <summary>按一次坐骑键：飞行中 = 即刻落地/解除坐骑（配合 DR「即刻下坐骑」），地面 = 解除坐骑。</summary>
+    public static void PressMountKey()
+    {
+        var am = FFXIVClientStructs.FFXIV.Client.Game.ActionManager.Instance();
+        if (am != null && am->GetActionStatus(FFXIVClientStructs.FFXIV.Client.Game.ActionType.GeneralAction, 9) == 0)
+        {
+            am->UseAction(FFXIVClientStructs.FFXIV.Client.Game.ActionType.GeneralAction, 9);
+        }
+        else
+        {
+            // 官方命令表无 /dismount；/mount 在骑乘中执行即为解散坐骑
+            Chat.ExecuteCommand("/mount");
+        }
+    }
+
+    /// <summary>UI「自动下坐骑」行的测试按钮：执行一次坐骑命令，用于验收空中一次按键能否直接落地。</summary>
+    public static void TestDismount()
+    {
+        if (!Player.Available)
+        {
+            Notify.Error("请先登录角色再测试。");
+            return;
+        }
+        if (!Player.Mounted)
+        {
+            Notify.Info("测试：当前未骑乘，已发送坐骑命令（会变成上坐骑）——请在骑乘/飞行状态下测试。");
+            PressMountKey();
+            return;
+        }
+        PressMountKey();
+        Notify.Info("测试：已发送一次坐骑命令（空中应直接落地并解除坐骑）。");
     }
 
     /// <summary>输出中：监测目标死亡。目标丢失时保持输出并自动重新选中。</summary>
@@ -1108,12 +1019,29 @@ internal static unsafe class HuntController
         if (!P.Config.AutoAttack) return;
         Chat.ExecuteCommand(P.Config.RotationStartCommand);
         Dbg.Log("执行输出命令: " + P.Config.RotationStartCommand);
+
+        // 自动躲机制：先 /rotation Manual 再 /vbm ai on——顺序不能颠倒，
+        // AI 开启后会立刻接管移动躲避，必须等输出模式已由 RotationSolver 接管后再开。
+        if (P.Config.AutoDodge)
+        {
+            Chat.ExecuteCommand(P.Config.AiStartCommand);
+            aiDodgeActive = true;
+            Dbg.Log("执行开启 AI 躲避命令: " + P.Config.AiStartCommand);
+        }
     }
 
     private static void StopOutput()
     {
         Chat.ExecuteCommand(P.Config.RotationStopCommand);
         Dbg.Log("执行停止输出命令: " + P.Config.RotationStopCommand);
+
+        // 先停输出再关 AI；只有确实开过才发，避免每只怪结束都白刷一次指令。
+        if (aiDodgeActive)
+        {
+            Chat.ExecuteCommand(P.Config.AiStopCommand);
+            aiDodgeActive = false;
+            Dbg.Log("执行关闭 AI 躲避命令: " + P.Config.AiStopCommand);
+        }
     }
 
     private static void OnMobKilled()
@@ -1189,8 +1117,8 @@ internal static unsafe class HuntController
         navStarted = false;
         notifiedNoHunt = false;
         mountBlocked = false;
-        dismountPending = false;
         dismountWarned = false;
+        dismountRetryFallback = false;
         preciseStarted = false;
         preciseDest = Vector3.Zero;
         lastTargetId = 0;
@@ -1201,6 +1129,12 @@ internal static unsafe class HuntController
         CurrentTargetRank = "";
         CurrentTargetHpPercent = 100f;
         S.VnavmeshIPC.StopPath();
+        // 中途关闭插件/重置时不要留下仍在自动躲避的 AI
+        if (aiDodgeActive)
+        {
+            Chat.ExecuteCommand(P.Config.AiStopCommand);
+            aiDodgeActive = false;
+        }
     }
 
     /// <summary>

@@ -103,7 +103,6 @@ internal static class OperationTracker
             HuntController.State.Targeting => $"狩猎 — 寻找目标{(t.Length > 0 ? $"（{t}）" : "")}",
             HuntController.State.Arrived => "狩猎 — 已到达，监控怪物刷新",
             HuntController.State.Attacking => $"狩猎 — 锁定目标{(t.Length > 0 ? $"（{t}）" : "")}",
-            HuntController.State.Descending => $"狩猎 — 下降中{(t.Length > 0 ? $"（{t}）" : "")}",
             HuntController.State.Dismounting => $"狩猎 — 下坐骑{(t.Length > 0 ? $"（{t}）" : "")}",
             HuntController.State.Outputting => $"狩猎 — 输出中{(t.Length > 0 ? $"（{t} {HuntController.CurrentTargetHpPercent:0}%）" : "")}",
             HuntController.State.Finished => null,

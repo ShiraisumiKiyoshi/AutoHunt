@@ -1,3 +1,6 @@
+using System.Net.Http;
+using System.Text.Json;
+using AutoHunt.Services;
 using ECommons.GameHelpers;
 namespace AutoHunt;
 
@@ -30,7 +33,7 @@ internal static unsafe class InstanceController
 
     private static uint lastInstanceId = 0;
 
-    // 缓存的副本区信息（仅供 UI 展示；Lifestream 依赖内部"学习"状态，可能返回 0，不可用于流程判定）
+    // 缓存的副本区信息（仅供 UI 展示；区数取自本机学习到的最新区号，未学习到则为 0，不用于流程判定）
     private static int cachedInstanceCount = 0;
     private static int cachedCurrentInstance = 0;
 
@@ -57,24 +60,26 @@ internal static unsafe class InstanceController
     private static readonly Dictionary<(uint World, uint Territory), int> noResponseCount = new();
 
     /// <summary>用户手动指定的分区情况（1=有分区，0=无分区）。来自 Config.ManualInstanceState，
-    /// 优先级最高：自动识别与"重置识别"都不会覆盖它。</summary>
+    /// 优先级最高：自动识别、文档同步与"重置"之外的任何来源都不会覆盖它。</summary>
     private static readonly Dictionary<(uint World, uint Territory), int> manualStates = new();
 
-    /// <summary>腾讯文档《副本地图识别表》提供的默认值（1/0），只读、不落盘。
-    /// 自动识别优先级高于它，因此文档过时也能被现场证据纠正。</summary>
-    private static readonly Dictionary<(uint World, uint Territory), int> defaultStates = new();
+    /// <summary>从云端同步下来的分区快照（整服覆盖）：服务器 World RowId → 该服「有分区」的地图集合。
+    /// 出现过在本集合里的服务器，其全部地图都有确定值（集合内=1，集合外=0）。</summary>
+    private static readonly Dictionary<uint, HashSet<uint>> syncedWorlds = new();
+
+    /// <summary>被手动重置为「未识别」的地图（优先级最高：命中即显示未识别）。</summary>
+    private static readonly HashSet<(uint World, uint Territory)> forcedUnknown = new();
 
     /// <summary>各「服务器 + 地图」已确认到达过的最高副本区号。
     /// DR 反馈"没有下一个副本区"时记录，避免车头每来一个坐标就重复"传送水晶→切区"空转。</summary>
     private static readonly Dictionary<(uint World, uint Territory), int> maxLineByTerritory = new();
 
-    /// <summary>地图名 → TerritoryType（文档默认表解析用，懒加载）。</summary>
+    /// <summary>地图名 → TerritoryType（懒加载，名字兜底解析用）。</summary>
     private static Dictionary<string, uint> territoryIdByName;
 
     private static readonly Dictionary<uint, string> worldNameCache = new();
 
     private static bool knowledgeLoaded = false;
-    private static bool defaultsBuilt = false;
 
     /// <summary>最近一次观测到的服务器 RowId（用于检测跨大区/跨服，切换时清空瞬态缓存）。</summary>
     private static uint lastWorldId = 0;
@@ -256,31 +261,39 @@ internal static unsafe class InstanceController
         return -1;
     }
 
-    /// <summary>腾讯文档默认表的值：1=有分区，0=无分区，-1=表里没有这张图/这个服务器。</summary>
-    public static int GetDefaultState(uint world, uint territory)
+    /// <summary>云端同步的分区状态：1=有分区，0=无分区，-1=该服务器还没有同步数据。
+    /// 同步是整服覆盖的：只要该服出现过在快照里，集合外的一律算无分区。</summary>
+    public static int GetSyncedState(uint world, uint territory)
     {
         if (world == 0 || territory == 0) return -1;
-        EnsureDefaults();
-        return defaultStates.TryGetValue((world, territory), out var v) ? v : -1;
+        EnsureKnowledgeLoaded();
+        if (!syncedWorlds.TryGetValue(world, out var set)) return -1;
+        return set.Contains(territory) ? 1 : 0;
     }
 
-    /// <summary>最终生效的分区情况：手动 &gt; 自动识别 &gt; 文档默认；都没有返回 -1（未识别）。</summary>
+    /// <summary>最终生效的分区状态：手动 &gt; 文档同步 &gt; 自动识别；都没有返回 -1（未识别）。
+    /// 被手动重置过（ForcedUnknownMaps）的地图一律返回 -1。</summary>
     public static int GetEffectiveState(uint world, uint territory)
     {
         if (world == 0 || territory == 0) return -1;
+        EnsureKnowledgeLoaded();
+        if (forcedUnknown.Contains((world, territory))) return -1;
         var m = GetManualState(world, territory);
         if (m >= 0) return m;
-        var a = GetAutoState(world, territory);
-        if (a >= 0) return a;
-        return GetDefaultState(world, territory);
+        var s = GetSyncedState(world, territory);
+        if (s >= 0) return s;
+        return GetAutoState(world, territory);
     }
 
-    /// <summary>生效值的来源文字（供 UI 显示）：手动 / 自动识别 / 文档默认 / 未识别。</summary>
+    /// <summary>生效值的来源文字（供 UI 显示）：手动 / 文档同步 / 自动识别 / 未识别。</summary>
     public static string GetStateSource(uint world, uint territory)
     {
+        if (world == 0 || territory == 0) return "未识别";
+        EnsureKnowledgeLoaded();
+        if (forcedUnknown.Contains((world, territory))) return "手动重置";
         if (GetManualState(world, territory) >= 0) return "手动";
+        if (GetSyncedState(world, territory) >= 0) return "文档同步";
         if (GetAutoState(world, territory) >= 0) return "自动识别";
-        if (GetDefaultState(world, territory) >= 0) return "文档默认";
         return "未识别";
     }
 
@@ -296,6 +309,15 @@ internal static unsafe class InstanceController
             P.Config.ManualInstanceState ??= new();
             if (state is 1 or 0)
             {
+                // 重新指定了状态：撤销之前的「重置为未识别」标记
+                forcedUnknown.Remove((world, territory));
+                P.Config.ForcedUnknownMaps ??= new();
+                if (P.Config.ForcedUnknownMaps.TryGetValue(world, out var fu))
+                {
+                    fu.Remove(territory);
+                    if (fu.Count == 0) P.Config.ForcedUnknownMaps.Remove(world);
+                }
+
                 if (!P.Config.ManualInstanceState.TryGetValue(world, out var dict))
                     P.Config.ManualInstanceState[world] = dict = new();
                 dict[territory] = state.Value;
@@ -327,6 +349,41 @@ internal static unsafe class InstanceController
                 + $"（{GetMapName(territory)}）→ {text}");
         }
         catch (Exception e) { PluginLog.Warning($"[AutoHunt] 保存手动分区设置失败: {e.Message}"); }
+    }
+
+    /// <summary>把某张地图重置为「未识别」：清掉手动值、自动识别记录，并打上强制未识别标记
+    /// （否则文档同步的快照会立刻把它算回「无分区」）。</summary>
+    public static void SetStateToUnknown(uint world, uint territory)
+    {
+        if (world == 0 || territory == 0) return;
+        EnsureKnowledgeLoaded();
+        try
+        {
+            P.Config.ManualInstanceState ??= new();
+            if (P.Config.ManualInstanceState.TryGetValue(world, out var dict))
+            {
+                dict.Remove(territory);
+                if (dict.Count == 0) P.Config.ManualInstanceState.Remove(world);
+            }
+            manualStates.Remove((world, territory));
+
+            var changed = lineCapableTerritories.Remove((world, territory));
+            changed |= nonInstancedTerritories.Remove((world, territory));
+            noResponseCount.Remove((world, territory));
+            probeTimes.Remove((world, territory));
+
+            P.Config.ForcedUnknownMaps ??= new();
+            if (!P.Config.ForcedUnknownMaps.TryGetValue(world, out var fu))
+                P.Config.ForcedUnknownMaps[world] = fu = new List<uint>();
+            if (!fu.Contains(territory)) fu.Add(territory);
+            forcedUnknown.Add((world, territory));
+
+            if (changed) SaveKnowledge();
+            EzConfig.Save();
+            PluginLog.Information($"[AutoHunt] {GetWorldNameById(world)} - 地图 {territory}"
+                + $"（{GetMapName(territory)}）已重置为未识别");
+        }
+        catch (Exception e) { PluginLog.Warning($"[AutoHunt] 重置地图分区状态失败: {e.Message}"); }
     }
 
     /// <summary>服务器 World RowId → 服务器名（Excel 未就绪时返回空串）。</summary>
@@ -368,63 +425,17 @@ internal static unsafe class InstanceController
         territoryIdByName = map;
     }
 
-    /// <summary>把腾讯文档默认表解析成「服务器 RowId + 地图 TerritoryType」的默认值（懒加载，失败下次重试）。</summary>
-    private static void EnsureDefaults()
-    {
-        if (defaultsBuilt) return;
-        try
-        {
-            EnsureTerritoryNameMap();
-            if (territoryIdByName == null || territoryIdByName.Count == 0) return;
-            var worlds = Svc.Data.GetExcelSheet<World>();
-            if (worlds == null) return;
-
-            var built = 0;
-            foreach (var w in worlds)
-            {
-                var worldName = w.Name.ToString();
-                if (worldName.IsNullOrEmpty()) continue;
-                if (!InstanceMapDefaults.IsCoveredWorld(worldName)) continue;
-                worldNameCache[w.RowId] = worldName;
-                foreach (var version in InstanceMapDefaults.Versions)
-                {
-                    foreach (var mapName in version.Maps)
-                    {
-                        var state = InstanceMapDefaults.GetDefaultState(worldName, mapName);
-                        if (state < 0) continue;
-                        var territory = GetTerritoryIdByMapName(mapName);
-                        if (territory == 0) continue; // 客户端还没更新到这张图
-                        defaultStates[(w.RowId, territory)] = state;
-                        built++;
-                    }
-                }
-            }
-
-            defaultsBuilt = built > 0;
-            if (defaultsBuilt)
-                PluginLog.Information($"[AutoHunt] 副本地图识别默认表已载入：{built} 条「服务器×地图」默认值");
-        }
-        catch (Exception e)
-        {
-            Dbg.Log($" 副本地图默认表载入失败（稍后重试）: {e.Message}");
-        }
-    }
-
     /// <summary>某服务器上「有分区 / 无分区」的地图数量（按生效值统计，供 UI 展示）。</summary>
     public static (int LineCapable, int NonInstanced) CountStates(uint world)
     {
         if (world == 0) return (0, 0);
         EnsureKnowledgeLoaded();
-        EnsureDefaults();
-        var territories = lineCapableTerritories.Where(k => k.World == world).Select(k => k.Territory)
-            .Concat(nonInstancedTerritories.Where(k => k.World == world).Select(k => k.Territory))
-            .Concat(manualStates.Where(k => k.Key.World == world).Select(k => k.Key.Territory))
-            .Concat(defaultStates.Where(k => k.Key.World == world).Select(k => k.Key.Territory))
-            .Distinct();
         var line = 0;
         var non = 0;
-        foreach (var t in territories)
+        foreach (var m in InstanceMapDefaults.Maps)
         {
+            var t = ResolveTerritory(m);
+            if (t == 0) continue;
             switch (GetEffectiveState(world, t))
             {
                 case 1: line++; break;
@@ -439,19 +450,45 @@ internal static unsafe class InstanceController
 
     public static int KnownNonInstancedCount => CountStates(GetCurrentWorldId()).NonInstanced;
 
-    /// <summary>已有识别记录的服务器数量（供 UI 展示）。</summary>
+    /// <summary>已有分区状态记录的服务器数量（供 UI 展示）。</summary>
     public static int KnownWorldCount
     {
         get
         {
             EnsureKnowledgeLoaded();
-            EnsureDefaults();
+            // 按「服务器名」去重统计，而不是按 World RowId：
+            // 客户端 World 表里存在同一服务器多行的情况（同名不同 RowId，如豆豆柴 5 个服务器各有两行），
+            // 按 RowId 算会把同一台服务器重复计数（28 个服务器显示成 33 个）。
             return lineCapableTerritories.Select(k => k.World)
                 .Concat(nonInstancedTerritories.Select(k => k.World))
                 .Concat(manualStates.Keys.Select(k => k.World))
-                .Concat(defaultStates.Keys.Select(k => k.World))
-                .Where(w => w != 0).Distinct().Count();
+                .Concat(syncedWorlds.Keys)
+                .Where(w => w != 0)
+                .Select(GetWorldNameById)
+                .Where(InstanceMapDefaults.IsCoveredWorld)
+                .Distinct(StringComparer.Ordinal)
+                .Count();
         }
+    }
+
+    /// <summary>地图名 → 已解析的 TerritoryType（缓存；只在解析成功时写入，数据未就绪时下次重试）。</summary>
+    private static readonly Dictionary<string, uint> resolvedTerritory = new(StringComparer.Ordinal);
+
+    /// <summary>解析地图条目对应的 TerritoryType：优先用清单里记录的 RowId（需与客户端名字对得上），
+    /// 否则按名字在 TerritoryType 表里查（同名取最小 RowId）。0 = 客户端还没有这张图。</summary>
+    public static uint ResolveTerritory(InstanceMapDefaults.MapEntry entry)
+    {
+        if (entry.Name.IsNullOrEmpty()) return entry.Territory;
+        if (resolvedTerritory.TryGetValue(entry.Name, out var cached)) return cached;
+
+        uint tid = 0;
+        if (entry.Territory != 0 && GetMapName(entry.Territory) == entry.Name)
+            tid = entry.Territory;
+        else
+            tid = GetTerritoryIdByMapName(entry.Name);
+        if (tid == 0) tid = entry.Territory;
+        if (tid != 0) resolvedTerritory[entry.Name] = tid;
+        return tid;
     }
 
     /// <summary>把配置中持久化的识别记录载入内存（进程内只执行一次）。</summary>
@@ -485,8 +522,22 @@ internal static unsafe class InstanceController
                     manualStates[(world, t)] = v;
                 }
             }
-            PluginLog.Information($"[AutoHunt] 副本地图识别已载入：{KnownWorldCount} 个服务器，共 "
-                + $"有分线 {lineCapableTerritories.Count} / 不分线 {nonInstancedTerritories.Count} / 手动 {manualStates.Count} 条"
+            P.Config.SyncedLineCapableByWorld ??= new();
+            foreach (var (world, list) in P.Config.SyncedLineCapableByWorld)
+            {
+                if (world == 0 || list == null) continue;
+                syncedWorlds[world] = new HashSet<uint>(list.Where(t => t != 0));
+            }
+            P.Config.ForcedUnknownMaps ??= new();
+            foreach (var (world, list) in P.Config.ForcedUnknownMaps)
+            {
+                if (world == 0 || list == null) continue;
+                foreach (var t in list)
+                    if (t != 0) forcedUnknown.Add((world, t));
+            }
+            PluginLog.Information($"[AutoHunt] 地图分区状态已载入：{KnownWorldCount} 个服务器，共 "
+                + $"有分线 {lineCapableTerritories.Count} / 不分线 {nonInstancedTerritories.Count}"
+                + $" / 手动 {manualStates.Count} / 同步 {syncedWorlds.Count} 服"
                 + $"（当前服务器 {GetCurrentWorldName()}：有分线 {KnownInstancedCount} 张 / 不分线 {KnownNonInstancedCount} 张）");
         }
         catch (Exception e)
@@ -524,9 +575,14 @@ internal static unsafe class InstanceController
             Dbg.Log($" 服务器未就绪，暂不记录地图 {territory} 的分线能力");
             return;
         }
-        if (GetManualState(k.World, territory) == 0)
+        if (forcedUnknown.Contains(k))
         {
-            Dbg.Log($" {GetWorldNameById(k.World)} - 地图 {territory} 已被手动标记为无分区，忽略自动识别");
+            Dbg.Log($" {GetWorldNameById(k.World)} - 地图 {territory} 已被手动重置为未识别，忽略自动识别");
+            return;
+        }
+        if (GetManualState(k.World, territory) == 0 || GetSyncedState(k.World, territory) == 0)
+        {
+            Dbg.Log($" {GetWorldNameById(k.World)} - 地图 {territory} 已标记为无分区，忽略自动识别");
             return;
         }
         var changed = lineCapableTerritories.Add(k);
@@ -544,21 +600,25 @@ internal static unsafe class InstanceController
         EnsureKnowledgeLoaded();
         var k = K(territory);
         if (k.World == 0) return;
+        if (forcedUnknown.Contains(k)) return; // 用户已重置为未识别，自动识别不再插手
         if (GetManualState(k.World, territory) >= 0) return; // 用户已手动指定，自动识别不再插手
+        if (GetSyncedState(k.World, territory) >= 0) return; // 文档同步已给出结论，自动识别不再插手
         if (lineCapableTerritories.Contains(k)) return;
-        if (GetDefaultState(k.World, territory) == 1) return; // 文档默认有分区：不因一次无响应就改判
         if (!nonInstancedTerritories.Add(k)) return;
         SaveKnowledge();
         PluginLog.Information($"[AutoHunt] {GetWorldNameById(k.World)} - 地图 {territory} 确认为「不分线」（已记录）");
     }
 
-    /// <summary>清空全部服务器×地图的「自动识别」记录（UI「重置副本地图识别」按钮）。
-    /// 手动编辑的结果（Config.ManualInstanceState）与腾讯文档默认表不受影响——重置后回到文档默认值。</summary>
-    public static void ResetKnownMaps()
+    /// <summary>把全部服务器的全部地图分区状态重置为「未识别」（UI「重置全部地图分区」按钮）：
+    /// 手动编辑、文档同步、自动识别三份记录一起清空。</summary>
+    public static void ResetAllMapStates()
     {
         knowledgeLoaded = true;
         lineCapableTerritories.Clear();
         nonInstancedTerritories.Clear();
+        manualStates.Clear();
+        syncedWorlds.Clear();
+        forcedUnknown.Clear();
         noResponseCount.Clear();
         lastKnownLineByTerritory.Clear();
         maxLineByTerritory.Clear();
@@ -566,11 +626,181 @@ internal static unsafe class InstanceController
         {
             P.Config.KnownInstancedByWorld.Clear();
             P.Config.KnownNonInstancedByWorld.Clear();
+            P.Config.ManualInstanceState.Clear();
+            P.Config.SyncedLineCapableByWorld.Clear();
+            P.Config.ForcedUnknownMaps.Clear();
+            P.Config.InstanceMapSyncTime = "";
             EzConfig.Save();
         }
         catch { }
-        PluginLog.Information("[AutoHunt] 已重置副本地图识别记录（自动识别，全部服务器）");
-        Notify.Info("已重置副本地图识别记录（手动编辑与腾讯文档默认值保留）。");
+        PluginLog.Information("[AutoHunt] 已重置全部地图分区状态（手动 / 同步 / 自动识别），全部回到未识别");
+        Notify.Info("已把全部地图分区状态重置为未识别。");
+    }
+
+    // ===== 分区数据同步（腾讯文档 → 云端 JSON → 插件） =====
+
+    private static readonly JsonSerializerOptions syncJsonOpts = new() { PropertyNameCaseInsensitive = true };
+
+    /// <summary>下载完成、等待主循环套用的同步 JSON（网络线程只下载，解析与写配置统一在主循环做）。</summary>
+    private static string pendingSyncJson;
+    private static string pendingSyncError;
+    private static Dictionary<string, List<uint>> worldIdsByName;
+
+    /// <summary>服务器名 → 该名字对应的全部 World RowId（客户端表里同名多行时全部返回）。</summary>
+    public static IReadOnlyList<uint> GetWorldIdsByName(string worldName)
+    {
+        if (worldName.IsNullOrEmpty()) return Array.Empty<uint>();
+        if (worldIdsByName == null)
+        {
+            var map2 = new Dictionary<string, List<uint>>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var w in Svc.Data.GetExcelSheet<World>())
+                {
+                    try
+                    {
+                        var n = w.Name.ToString().Trim();
+                        if (n.IsNullOrEmpty()) continue;
+                        if (!map2.TryGetValue(n, out var list)) map2[n] = list = new List<uint>();
+                        list.Add(w.RowId);
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception e) { PluginLog.Warning($"[AutoHunt] 读取服务器表失败: {e.Message}"); }
+            if (map2.Count > 0) worldIdsByName = map2;
+        }
+        return worldIdsByName != null && worldIdsByName.TryGetValue(worldName, out var ids)
+            ? ids : Array.Empty<uint>();
+    }
+
+    /// <summary>从云端拉取分区数据（UI「分区数据同步」按钮）。只负责发起下载，解析与套用交给主循环。</summary>
+    public static void SyncFromCloud()
+    {
+        if (InstanceMapSyncService.Busy)
+        {
+            Notify.Info("分区数据同步正在进行中…");
+            return;
+        }
+        var url = P.Config.InstanceMapSyncUrl;
+        if (url.IsNullOrEmpty())
+        {
+            Notify.Error("分区数据同步失败：没有配置同步地址。");
+            return;
+        }
+        Notify.Info("正在同步分区数据…");
+        InstanceMapSyncService.Fetch(url,
+            text => pendingSyncJson = text,
+            err => pendingSyncError = err);
+    }
+
+    /// <summary>主循环：把下载好的同步数据整服覆盖写入状态。</summary>
+    private static void ApplyPendingSync()
+    {
+        if (pendingSyncError != null)
+        {
+            var err = pendingSyncError;
+            pendingSyncError = null;
+            PluginLog.Warning($"[AutoHunt] 分区数据同步失败: {err}");
+            Notify.Error($"分区数据同步失败：{err}");
+            return;
+        }
+        var json = pendingSyncJson;
+        if (json == null) return;
+        pendingSyncJson = null;
+
+        MapSyncPayload payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<MapSyncPayload>(json, syncJsonOpts);
+        }
+        catch (Exception e)
+        {
+            PluginLog.Warning($"[AutoHunt] 分区数据解析失败: {e.Message}");
+            Notify.Error($"分区数据同步失败：数据格式不对（{e.Message}）");
+            return;
+        }
+        if (payload?.Servers == null || payload.Servers.Count == 0)
+        {
+            Notify.Error("分区数据同步失败：云端返回的数据为空。");
+            return;
+        }
+
+        EnsureKnowledgeLoaded();
+        P.Config.SyncedLineCapableByWorld ??= new();
+        var applied = 0;
+        var mapMissing = 0;
+        var servers = new List<string>();
+        var skipped = new List<string>();
+
+        foreach (var s in payload.Servers)
+        {
+            var name = s.World?.Trim();
+            if (name.IsNullOrEmpty()) continue;
+            var ids = GetWorldIdsByName(name);
+            if (ids.Count == 0)
+            {
+                skipped.Add(name);
+                continue;
+            }
+
+            var territories = new HashSet<uint>();
+            foreach (var rawMap in s.LineCapable ?? new List<string>())
+            {
+                // 兼容文档里带版本号前缀的写法（如「7.0 遗产之地」）
+                var mapName = rawMap?.Trim() ?? "";
+                var sp = mapName.IndexOf(' ');
+                if (sp > 0) mapName = mapName[(sp + 1)..].Trim();
+                if (mapName.IsNullOrEmpty()) continue;
+
+                var entry = InstanceMapDefaults.FindMap(mapName);
+                var tid = entry != null ? ResolveTerritory(entry) : GetTerritoryIdByMapName(mapName);
+                if (tid == 0)
+                {
+                    mapMissing++;
+                    PluginLog.Warning($"[AutoHunt] 分区同步：{name} 的地图「{mapName}」在客户端里找不到，已跳过");
+                    continue;
+                }
+                territories.Add(tid);
+            }
+
+            var list = territories.OrderBy(t => t).ToList();
+            foreach (var id in ids)
+            {
+                P.Config.SyncedLineCapableByWorld[id] = new List<uint>(list);
+                syncedWorlds[id] = new HashSet<uint>(list);
+            }
+            servers.Add($"{name}({list.Count} 张)");
+            applied++;
+        }
+
+        P.Config.InstanceMapSyncTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+        EzConfig.Save();
+
+        PluginLog.Information($"[AutoHunt] 分区数据同步已套用：{applied} 个服务器"
+            + (skipped.Count > 0 ? $"；服务器未匹配 {skipped.Count} 个（{string.Join("、", skipped)}）" : "")
+            + (mapMissing > 0 ? $"；地图未匹配 {mapMissing} 条" : ""));
+        if (applied == 0)
+        {
+            Notify.Error("分区数据同步未生效：服务器一个都没匹配上（请确认游戏数据已就绪后重试）。");
+            return;
+        }
+        Notify.Info($"分区数据同步完成：{applied} 个服务器已更新"
+            + (skipped.Count > 0 ? $"（{skipped.Count} 个服务器未匹配已跳过）" : "") + "。");
+    }
+
+    private sealed class MapSyncPayload
+    {
+        public string Updated { get; set; }
+        public int Version { get; set; }
+        public List<MapSyncServer> Servers { get; set; }
+    }
+
+    private sealed class MapSyncServer
+    {
+        public string World { get; set; }
+        public string Dc { get; set; }
+        public List<string> LineCapable { get; set; }
     }
 
 
@@ -592,6 +822,31 @@ internal static unsafe class InstanceController
         if (name.IsNullOrEmpty()) return "";
         var line = GetBestKnownInstanceId();
         return line > 0 ? $"{name}{line}线" : name;
+    }
+
+    /// <summary>当前地图的分区状态：1=有分区，0=不分区，-1=未识别（供 UI 配色）。</summary>
+    public static int CurrentLineState
+    {
+        get
+        {
+            var t = Svc.ClientState.TerritoryType;
+            if (t == 0) return -1;
+            return GetEffectiveState(GetCurrentWorldId(), t);
+        }
+    }
+
+    /// <summary>主页「副本区」卡片文案：
+    /// 未识别 → 「未识别」；不分区 → 「不分区」；有分区 → 「当前副本区 / 副本区总数」（如 1 / 2）。
+    /// 副本区总数取自本图已确认到达过的最高区号（游戏不对外提供真实总数）。</summary>
+    public static string CurrentLineLabel()
+    {
+        var state = CurrentLineState;
+        if (state < 0) return "未识别";
+        if (state == 0) return "不分区";
+        var cur = CachedCurrentInstance > 0 ? CachedCurrentInstance : GetBestKnownInstanceId();
+        if (cur <= 0) return "读取中";
+        var total = Math.Max(CachedInstanceCount, cur);
+        return $"{cur} / {total}";
     }
 
     /// <summary>记录一次已知区号（原生读到 / 我方切换目标）。</summary>
@@ -839,6 +1094,20 @@ internal static unsafe class InstanceController
         }
     }
 
+    /// <summary>未识别地图的探测时间戳（同一「服务器+地图」60 秒内只探测一次，避免反复刷指令）。</summary>
+    private static readonly Dictionary<(uint World, uint Territory), DateTime> probeTimes = new();
+
+    /// <summary>是否允许对这张图发起探测（节流）。</summary>
+    private static bool CanProbeNow(uint territory)
+    {
+        var k = K(territory);
+        if (k.World == 0) return false;
+        var now = DateTime.Now;
+        if (probeTimes.TryGetValue(k, out var last) && (now - last).TotalSeconds < 60) return false;
+        probeTimes[k] = now;
+        return true;
+    }
+
     /// <summary>
     /// 击杀已满且车头新坐标仍在本地图 → 安排「传送最近水晶 → /pdr insc 当前区号+1」。
     /// 条件满足时设置 TeleportTo 与 HeldCoordinate 并返回 true；否则返回 false 走普通坐标流程。
@@ -854,20 +1123,23 @@ internal static unsafe class InstanceController
         var cur = GetBestKnownInstanceId();
         if (cur < 1)
         {
+            // 分区状态未识别：发一次 /pdr insc 1 探测——DR 有反馈「当前所在副本区」即判有分区，
+            // 连续无响应则判不分线并记录（探测完由主循环重放 HeldCoordinate 继续流程）。
+            var st = GetEffectiveState(K(tp.TerritoryId).World, tp.TerritoryId);
+            if (st < 0 && CanProbeNow(tp.TerritoryId))
+            {
+                P.HeldCoordinate = tp;
+                BeginDrSwitch(1);
+                PluginLog.Information($"[AutoHunt] 地图 {tp.TerritoryId} 分区状态未识别：发起探测（/pdr insc 1）");
+                return true;
+            }
             Dbg.Log(" 击杀已满且车头坐标在本图，但读不到当前副本区号（原生=0 且无历史记录），无法安排切区");
             return false;
         }
 
-        // 已是本图最后一个副本区（Lifestream 已学习到区数且当前已到顶）：
-        // 不切区——车头接下来大概率带去下一地图，直接前往坐标即可，
+        // 已确认本图最高副本区（DR 反馈过"No more instances"/切到顶）：
+        // 不再切区——车头接下来大概率带去下一地图，直接前往坐标即可，
         // 也避免对不存在的「下一区」发 /pdr insc 空转
-        var knownCount = S.LifestreamIPC.GetInstanceCount();
-        if (knownCount > 1 && cur >= knownCount)
-        {
-            Dbg.Log($" 已在最后一个副本区（{cur}/{knownCount}），跳过切区，直接前往车头坐标");
-            return false;
-        }
-
         // DR 已明确反馈过"没有下一个副本区"：同样不再重试，避免每个车头坐标都传送水晶空转
         if (maxLineByTerritory.TryGetValue(K(tp.TerritoryId), out var maxLine) && maxLine > 1 && cur >= maxLine)
         {
@@ -893,8 +1165,8 @@ internal static unsafe class InstanceController
 
     public static void Update()
     {
-        if (S.LifestreamIPC == null) return;
         EnsureKnowledgeLoaded();
+        ApplyPendingSync();
 
         // 服务器变化检测：跨大区/跨服后，原生区号与识别记录都按新服务器重新计算
         var worldNow = GetCurrentWorldId();
@@ -944,8 +1216,9 @@ internal static unsafe class InstanceController
         // 定期刷新副本区信息缓存（仅供 UI 显示）
         if (EzThrottler.Throttle("WYInstanceCache", 2000))
         {
-            cachedInstanceCount = S.LifestreamIPC.GetInstanceCount();
-            cachedCurrentInstance = S.LifestreamIPC.GetCurrentInstanceNumber();
+            cachedCurrentInstance = GetBestKnownInstanceId();
+            cachedInstanceCount = maxLineByTerritory.TryGetValue((worldNow, Svc.ClientState.TerritoryType), out var ml)
+                ? ml : 0;
         }
     }
 
@@ -1033,7 +1306,7 @@ internal static unsafe class InstanceController
             var line = GetBestKnownInstanceId();
             Dbg.Log($"击杀扫描汇总: 参与中存活 {aliveEngaged} 只 / 待计数尸体 {deadPending} 具 / 视野内狩猎怪 {huntAlive} 只"
                 + $" | 本桶击杀 {GetBucketCount(territory, line)}/{P.Config.KillsPerInstance}（地图 {territory} {line}号区）"
-                + $" | 原生副本区={GetNativeInstanceId()} | Lifestream区号={cachedCurrentInstance}/共{cachedInstanceCount}区"
+                + $" | 原生副本区={GetNativeInstanceId()} | 区号={cachedCurrentInstance}/已知最多{cachedInstanceCount}区"
                 + $" | 切区中={P.SwitchInProgress}（目标 {switchTargetLine}）"
                 + $" | 当前目标={(Svc.Targets.Target?.Name.TextValue ?? "无")} | HuntState={HuntController.CurrentState}");
         }

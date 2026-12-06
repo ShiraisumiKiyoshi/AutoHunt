@@ -57,11 +57,11 @@ public static unsafe class ConductorFetchService
         {
             if (TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _) && EzThrottler.Throttle("WYFetchClosePf1"))
             {
-                Chat.Instance.ExecuteCommand("/pfinder");
+                Chat.ExecuteCommand("/pfinder");
             }
         }, cfg);
         P.TaskManager.Enqueue(() => !TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _), cfg);
-        P.TaskManager.Enqueue(() => Chat.Instance.ExecuteCommand("/pfinder"), cfg);
+        P.TaskManager.Enqueue(() => Chat.ExecuteCommand("/pfinder"), cfg);
 
         // 等待面板就绪
         P.TaskManager.Enqueue(() => TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _), cfg);

@@ -48,11 +48,11 @@ public static unsafe class TaskCreateHuntPF
         {
             if (TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _) && EzThrottler.Throttle("WYPfinderCmd1"))
             {
-                Chat.Instance.ExecuteCommand("/pfinder");
+                Chat.ExecuteCommand("/pfinder");
             }
         }, cfg);
         P.TaskManager.Enqueue(() => !TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _), cfg);
-        P.TaskManager.Enqueue(() => Chat.Instance.ExecuteCommand("/pfinder"), cfg);
+        P.TaskManager.Enqueue(() => Chat.ExecuteCommand("/pfinder"), cfg);
 
         // 主面板就绪 → 写入留言 → 点击「队员招募」
         P.TaskManager.Enqueue(() =>
@@ -183,7 +183,7 @@ public static unsafe class TaskCreateHuntPF
                 && TryGetAddonByName<AtkUnitBase>("LookingForGroup", out _)
                 && EzThrottler.Throttle("WYPfinderCmd2"))
             {
-                Chat.Instance.ExecuteCommand("/pfinder");
+                Chat.ExecuteCommand("/pfinder");
                 var msg = new SeStringBuilder()
                     .AddUiForeground(1)
                     .Append("\uE078 已完成创建怪物狩猎招募")
