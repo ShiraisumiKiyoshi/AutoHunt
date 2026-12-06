@@ -9,10 +9,17 @@ internal static class ChatMessageHandler
         @"[(（]?\s*(\d{1,2})[.．](\d)\s*[,，、]\s*(\d{1,2})[.．](\d)\s*[)）]?",
         RegexOptions.Compiled);
 
+    /// <summary>系统日志「使用跨界传送移动到了神意之地。」——跨区落地的可靠信号。</summary>
+    private static readonly Regex CrossWorldRegex = new(
+        @"使用跨界传送移动到了\s*(?<world>[^\s。.，,]+)",
+        RegexOptions.Compiled);
+
     internal static void Chat_ChatMessage(IHandleableChatMessage cm)
     {
         // DR（Daily Routines）对 /pdr insc 的反馈：切区等待期间全程监听（不受车头过滤影响）
         try { InstanceController.OnChatFeedback(cm); } catch { }
+        // 系统日志里的「跨界传送到达」：跨区流程据此确认落地（不受车头过滤影响）
+        try { TryHandleCrossWorldLog(cm); } catch { }
         try
         {
             Handle(cm);
@@ -21,6 +28,15 @@ internal static class ChatMessageHandler
         {
             PluginLog.Error($"处理聊天消息时出错: {e}");
         }
+    }
+
+    /// <summary>匹配「使用跨界传送移动到了XXX。」并转发给跨区流程。</summary>
+    private static void TryHandleCrossWorldLog(IHandleableChatMessage cm)
+    {
+        var text = GetText(cm);
+        if (text.IsNullOrEmpty()) return;
+        var m = CrossWorldRegex.Match(text);
+        if (m.Success) CrossRegionController.OnGameLogCrossWorld(m.Groups["world"].Value);
     }
 
     private static void Handle(IHandleableChatMessage cm)

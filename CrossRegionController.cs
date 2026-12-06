@@ -29,6 +29,12 @@ internal static class CrossRegionController
     private static bool wasBetweenAreas = false;
     private static bool worldChanged = false;
 
+    /// <summary>系统日志「使用跨界传送移动到了XXX。」确认到的服务器名（到达的可靠信号）。</summary>
+    private static string logArrivedWorld = "";
+
+    /// <summary>跨区指令最多发送次数；发满后仍然继续等待到达，不中止流程。</summary>
+    private const int MaxTravelAttempts = 3;
+
     internal static bool Active => phase != Phase.Inactive;
 
     /// <summary>当前流程状态（状态页/操作条展示用）。</summary>
@@ -160,6 +166,7 @@ internal static class CrossRegionController
         travelAttempts = 0;
         wasBetweenAreas = false;
         worldChanged = false;
+        logArrivedWorld = "";
         pfEnqueued = false;
         fetchEnqueued = false;
     }
@@ -175,6 +182,7 @@ internal static class CrossRegionController
         fetchEnqueued = false;
         wasBetweenAreas = false;
         worldChanged = false;
+        logArrivedWorld = "";
     }
 
     /// <summary>
@@ -313,6 +321,7 @@ internal static class CrossRegionController
         travelAttempts = 0;
         wasBetweenAreas = false;
         worldChanged = false;
+        logArrivedWorld = "";
         phase = Phase.DcTravel;
         stepStart = DateTime.Now;
         PluginLog.Information($"[AutoHunt] 跨区：从「{worldAtStart}」跨往「{targetWorld}」（{WorldTravelCommand} {targetWorld}）");
@@ -328,11 +337,17 @@ internal static class CrossRegionController
         if (!string.IsNullOrEmpty(worldAtStart) && !string.IsNullOrEmpty(nowWorld) && nowWorld != worldAtStart)
             worldChanged = true;
 
+        // 系统日志「使用跨界传送移动到了XXX。」是明确的到达信号。
+        // 只靠 CurrentWorld 会漏判：读图 / 重新登录过渡期间玩家字段读不到，
+        // 而日志由游戏自己打印，落地那一刻必然出现。
+        var logArrived = !logArrivedWorld.IsNullOrEmpty()
+            && (logArrivedWorld == targetWorld || worldChanged);
+
         var elapsed = (DateTime.Now - stepStart).TotalSeconds;
 
-        // 到达判定：服务器确实变了（或名字与目标一致）、读图结束、角色可操作
+        // 到达判定：服务器确实变了（或名字与目标一致 / 日志已确认）、读图结束、角色可操作
         var arrived = !betweenAreas && Player.Interactable
-            && (worldChanged || (!string.IsNullOrEmpty(nowWorld) && nowWorld == targetWorld));
+            && (worldChanged || (!string.IsNullOrEmpty(nowWorld) && nowWorld == targetWorld) || logArrived);
         if (elapsed > 3 && arrived)
         {
             LogArrival(nowWorld);
@@ -345,35 +360,50 @@ internal static class CrossRegionController
 
         if (elapsed > 600)
         {
-            Notify.Error("跨区：等待跨区传送超时（10 分钟），已中止。");
+            Notify.Error($"跨区：等待跨界传送超时（10 分钟，目标「{targetWorld}」），已中止。");
             Reset();
             return;
         }
 
-        // 指令重发：DR 未响应时每 20 秒重试一次，最多 3 次，避免空等
         if (betweenAreas) return;
         if (Svc.Condition[ConditionFlag.InCombat] || Svc.Condition[ConditionFlag.Casting]) return;
         if (!Player.Interactable || Player.IsAnimationLocked) return;
 
-        if (EzThrottler.Throttle("WYCrossDcTravel", 20000))
+        // 指令重发：间隔 30 秒。发满 MaxTravelAttempts 次后**不再中止**，转入静默等待——
+        // DR 的跨界传送要排队 + 读图，实测有超过 2 分钟才落地的情况；
+        // 之前 60 秒内连发 3 次就 Reset，真正的到达反而没人接，后续传送水晶 / 获取车头 / 开招募全部丢失。
+        if (travelAttempts < MaxTravelAttempts)
         {
-            if (travelAttempts >= 3)
+            if (EzThrottler.Throttle("WYCrossDcTravel", 30000))
             {
-                PluginLog.Information($"[AutoHunt] 跨区：已发送 {travelAttempts} 次跨区指令仍未触发传送（目标 {targetWorld}）");
-                Notify.Error($"跨区：快捷跨界传送未响应（目标「{targetWorld}」）。请检查："
-                    + "①时间表中的服务器名是否正确 ②Daily Routines 设置中「快捷跨界传送」是否开启。已中止。");
-                Reset();
-                return;
+                travelAttempts++;
+                PluginLog.Information($"[AutoHunt] 跨区：第{travelAttempts}次发送 {WorldTravelCommand} {targetWorld}");
+                Chat.ExecuteCommand($"{WorldTravelCommand} {targetWorld}");
             }
-            travelAttempts++;
-            PluginLog.Information($"[AutoHunt] 跨区：第{travelAttempts}次发送 {WorldTravelCommand} {targetWorld}");
-            Chat.ExecuteCommand($"{WorldTravelCommand} {targetWorld}");
         }
+        else if (EzThrottler.Throttle("WYCrossDcTravelWait", 60000))
+        {
+            PluginLog.Information($"[AutoHunt] 跨区：已发送 {travelAttempts} 次指令，仍在等待到达「{targetWorld}」"
+                + $"（已等待 {elapsed:0} 秒，最长 600 秒）");
+        }
+    }
+
+    /// <summary>系统日志「使用跨界传送移动到了XXX。」命中：由 ChatMessageHandler 用正则抽到服务器名后转发。
+    /// 仅在跨区传送阶段生效，作为「已经落地」的可靠信号。</summary>
+    internal static void OnGameLogCrossWorld(string worldName)
+    {
+        if (phase != Phase.DcTravel) return;
+        var w = worldName?.Trim() ?? "";
+        if (w.IsNullOrEmpty()) return;
+        w = w.TrimEnd('。', '.', ' ');
+        if (w.IsNullOrEmpty() || w == logArrivedWorld) return;
+        logArrivedWorld = w;
+        PluginLog.Information($"[AutoHunt] 跨区：系统日志确认已跨界到「{w}」（目标「{targetWorld}」）");
     }
 
     private static void LogArrival(string nowWorld)
         => PluginLog.Information($"[AutoHunt] 跨区：已到达「{nowWorld}」（目标「{targetWorld}」，"
-            + $"读图 {wasBetweenAreas}，服务器变更 {worldChanged}）");
+            + $"读图 {wasBetweenAreas}，服务器变更 {worldChanged}，日志确认「{logArrivedWorld}」）");
 
     // ===== 阶段 3：传送到跨区后水晶 =====
 
