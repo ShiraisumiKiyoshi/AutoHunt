@@ -825,6 +825,11 @@ public partial class MainWindow : ConfigWindow
         DrawAetheryteCombo("##crosspost", P.Config.CrossRegionPostAetheryteId,
             "跨区完成后的传送目的地；选择「不传送」则跨界后不进行传送操作",
             v => { P.Config.CrossRegionPostAetheryteId = v; EzConfig.Save(); });
+        ImGui.SameLine(0, 8);
+        if (GhostButton("##tpPostNow", IcTarget, "立刻传送"))
+            CrossRegionController.TeleportToPostCrystalNow();
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("立刻传送到下拉框选中的水晶（单步动作，与跨区流程无关）；\n下拉框为「不传送」时会提示尚未设置");
 
         ImGui.Dummy(new Vector2(0, 6));
         BoldLabel("结束地图");
@@ -879,6 +884,7 @@ public partial class MainWindow : ConfigWindow
         var id = rowId; // 控件 ID 去重（无子窗口后同一父窗口内需唯一）
         var avail = rowRectMax.X - 14f - ImGui.GetCursorScreenPos().X - RightPad;
         var delW = ImGui.CalcTextSize("删除").X + 40f;
+        var goW = ImGui.CalcTextSize("服务器传送").X + DrawIconSize(IcGlobe).X + 7f + 26f;
 
         if (isNext) ImGui.PushStyleColor(ImGuiCol.Text, ColGreen);
         ImGui.SetNextItemWidth(64);
@@ -900,7 +906,7 @@ public partial class MainWindow : ConfigWindow
         ImGui.SameLine(0, 8);
         ImGui.TextColored(isNext ? ColGreen : ColSub, "→");
         ImGui.SameLine(0, 8);
-        ImGui.SetNextItemWidth(Math.Max(80, avail - 64 - 16 - 16 - delW - 16));
+        ImGui.SetNextItemWidth(Math.Max(80, avail - 64 - 16 - 16 - delW - goW - 16 - 16));
         var groups = CrossRegionController.GetScheduleWorldGroups();
         var worldDc = FindWorldDc(groups, e.World);
         var comboLabel = string.IsNullOrEmpty(e.World)
@@ -924,6 +930,12 @@ public partial class MainWindow : ConfigWindow
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("国服四大区的全部服务器，顺序与游戏「跨界传送」窗口一致（跨区时把服务器名交给 DR 快捷跨界传送）");
+
+        ImGui.SameLine(0, 8);
+        if (GhostButton($"##goto{id}", IcGlobe, "服务器传送"))
+            CrossRegionController.TravelToWorldNow(e.World);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("立刻执行跨区指令直接前往该服务器（默认 /pdr worldtravel <服务器>）；\n不走跨区流程——不取消车头、不传送水晶、不获取车头、不开招募");
 
         ImGui.SameLine(0, 8);
         if (GhostButton($"##del{id}", IcX, "删除", warn: true))

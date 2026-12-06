@@ -108,6 +108,18 @@ internal static class InstanceMapDefaults
     public static bool IsCoveredWorld(string worldName)
         => !worldName.IsNullOrEmpty() && coveredWorlds.Contains(worldName);
 
+    /// <summary>按服务器名查所属大区；不在国服 28 服名单里返回 null（如国际服）。
+    /// 统计上报用它而不是 World 表的 DataCenter 引用——后者在部分服务器行上失效，
+    /// 会把豆豆柴 / 莫古力 / 猫小胖 的服务器错报成「陆行鸟」。</summary>
+    public static string FindDataCenter(string worldName)
+    {
+        if (worldName.IsNullOrEmpty()) return null;
+        foreach (var (dc, servers) in DcServers)
+            if (servers.Contains(worldName, StringComparer.Ordinal))
+                return dc;
+        return null;
+    }
+
     /// <summary>按地图名查条目（不存在返回 null）。</summary>
     public static MapEntry? FindMap(string mapName)
         => !mapName.IsNullOrEmpty() && byName.TryGetValue(mapName, out var e) ? e : null;

@@ -113,9 +113,15 @@ internal static class StatsReporter
         catch { return ""; }
     }
 
-    /// <summary>角色原始大区名称（取 HomeWorld 所属大区）。</summary>
+    /// <summary>角色原始大区名称。
+    /// 优先按服务器名查国服 28 服静态表：World 表的 DataCenter 引用在部分服务器行上失效，
+    /// 会把豆豆柴 / 莫古力 / 猫小胖 的服务器错报成「陆行鸟」。国际服不在表内，退回引用取值。</summary>
     private static string GetHomeDataCenterName()
     {
+        var home = GetHomeWorldName();
+        var byName = InstanceMapDefaults.FindDataCenter(home);
+        if (!byName.IsNullOrEmpty()) return byName;
+
         try
         {
             var hw = Player.Object.HomeWorld;

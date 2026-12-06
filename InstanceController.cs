@@ -641,10 +641,16 @@ internal static unsafe class InstanceController
 
     private static readonly JsonSerializerOptions syncJsonOpts = new() { PropertyNameCaseInsensitive = true };
 
-    /// <summary>下载完成、等待主循环套用的同步 JSON（网络线程只下载，解析与写配置统一在主循环做）。</summary>
+    /// <summary>下载完成、等待主循环套用的同步 JSON（网络线程只下载，解析与写配置统一在主线程做）。</summary>
     private static string pendingSyncJson;
     private static string pendingSyncError;
     private static Dictionary<string, List<uint>> worldIdsByName;
+
+    // 套用重试：刚登录 / 过图时客户端 World 表可能还没就绪，此时匹配不到服务器，
+    // 直接丢弃会让用户白点一次同步。保留数据每 5 秒重试，最多 6 次（30 秒）。
+    private static long syncRetryAt;
+    private static int syncRetryCount;
+    private const int MaxSyncRetry = 6;
 
     /// <summary>服务器名 → 该名字对应的全部 World RowId（客户端表里同名多行时全部返回）。</summary>
     public static IReadOnlyList<uint> GetWorldIdsByName(string worldName)
@@ -694,20 +700,29 @@ internal static unsafe class InstanceController
             err => pendingSyncError = err);
     }
 
-    /// <summary>主循环：把下载好的同步数据整服覆盖写入状态。</summary>
-    private static void ApplyPendingSync()
+    /// <summary>主线程：把下载好的同步数据整服覆盖写入状态。
+    /// 由 Framework_Update 每帧<b>无条件</b>调用（早于总开关闸门）——同步是纯数据操作，
+    /// 一旦挂在受总开关 / 暂停门控的控制器里，就会出现「提示正在同步、状态却永远不变」。</summary>
+    public static void ApplyPendingSync()
     {
         if (pendingSyncError != null)
         {
             var err = pendingSyncError;
             pendingSyncError = null;
+            pendingSyncJson = null;
+            syncRetryAt = 0;
+            syncRetryCount = 0;
             PluginLog.Warning($"[AutoHunt] 分区数据同步失败: {err}");
             Notify.Error($"分区数据同步失败：{err}");
             return;
         }
         var json = pendingSyncJson;
         if (json == null) return;
-        pendingSyncJson = null;
+        if (syncRetryAt != 0)
+        {
+            if (Environment.TickCount64 < syncRetryAt) return;
+            syncRetryAt = 0;
+        }
 
         MapSyncPayload payload;
         try
@@ -716,12 +731,15 @@ internal static unsafe class InstanceController
         }
         catch (Exception e)
         {
+            pendingSyncJson = null;
+            syncRetryCount = 0;
             PluginLog.Warning($"[AutoHunt] 分区数据解析失败: {e.Message}");
             Notify.Error($"分区数据同步失败：数据格式不对（{e.Message}）");
             return;
         }
         if (payload?.Servers == null || payload.Servers.Count == 0)
         {
+            pendingSyncJson = null;
             Notify.Error("分区数据同步失败：云端返回的数据为空。");
             return;
         }
@@ -769,11 +787,32 @@ internal static unsafe class InstanceController
             {
                 P.Config.SyncedLineCapableByWorld[id] = new List<uint>(list);
                 syncedWorlds[id] = new HashSet<uint>(list);
+                // 文档同步是整服覆盖，比单张「重置为未识别」更新：
+                // 不清掉这些强制标记，同步结果会被它们整片压回「未识别」
+                if (P.Config.ForcedUnknownMaps.TryGetValue(id, out var fu) && fu.Count > 0)
+                {
+                    foreach (var t in fu) forcedUnknown.Remove((id, t));
+                    P.Config.ForcedUnknownMaps.Remove(id);
+                }
             }
             servers.Add($"{name}({list.Count} 张)");
             applied++;
         }
 
+        // 一台都没匹配上：多半是刚登录 / 过图时 World 表还没就绪，留着数据等会儿再试
+        if (applied == 0 && skipped.Count > 0 && syncRetryCount < MaxSyncRetry)
+        {
+            syncRetryCount++;
+            syncRetryAt = Environment.TickCount64 + 5000;
+            PendingSyncRetryNote = $"分区数据暂缓套用（服务器表未就绪），第 {syncRetryCount}/{MaxSyncRetry} 次重试";
+            PluginLog.Information($"[AutoHunt] {PendingSyncRetryNote}");
+            return;
+        }
+
+        pendingSyncJson = null;
+        syncRetryAt = 0;
+        syncRetryCount = 0;
+        PendingSyncRetryNote = "";
         P.Config.InstanceMapSyncTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
         EzConfig.Save();
 
@@ -788,6 +827,9 @@ internal static unsafe class InstanceController
         Notify.Info($"分区数据同步完成：{applied} 个服务器已更新"
             + (skipped.Count > 0 ? $"（{skipped.Count} 个服务器未匹配已跳过）" : "") + "。");
     }
+
+    /// <summary>最近一次同步重试的说明文字（供 UI 显示，无重试时为空）。</summary>
+    public static string PendingSyncRetryNote { get; private set; } = "";
 
     private sealed class MapSyncPayload
     {
@@ -1166,7 +1208,8 @@ internal static unsafe class InstanceController
     public static void Update()
     {
         EnsureKnowledgeLoaded();
-        ApplyPendingSync();
+        // 注意：分区数据同步的套用（ApplyPendingSync）不在这里——它由 Framework_Update
+        // 在总开关闸门之前无条件调用，避免总开关关闭时点了同步却毫无反应。
 
         // 服务器变化检测：跨大区/跨服后，原生区号与识别记录都按新服务器重新计算
         var worldNow = GetCurrentWorldId();

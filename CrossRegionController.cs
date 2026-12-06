@@ -612,4 +612,83 @@ internal static class CrossRegionController
         }
         return list.OrderBy(x => x.Item2).ToList();
     }
+
+    // ===== 手动快捷操作（跨区页按钮：不进入跨区流程状态机，只做单步动作） =====
+
+    /// <summary>「跨区后传送到水晶」旁的「立刻传送」：立刻传送到下拉框选中的水晶。
+    /// 与跨区流程无关，随时可手动执行；下拉框为「不传送」时拒绝并提示。</summary>
+    public static void TeleportToPostCrystalNow()
+    {
+        var post = P.Config.CrossRegionPostAetheryteId;
+        if (post == 0)
+        {
+            Notify.Error("尚未设置传送水晶（下拉框当前为「不传送」）。");
+            return;
+        }
+        if (!Player.Available)
+        {
+            Notify.Error("尚未进入游戏角色，无法传送。");
+            return;
+        }
+        if (Svc.Condition[ConditionFlag.BetweenAreas] || Svc.Condition[ConditionFlag.BetweenAreas51])
+        {
+            Notify.Info("正在过图，请稍后再试。");
+            return;
+        }
+        if (Svc.Condition[ConditionFlag.InCombat])
+        {
+            Notify.Error("战斗中无法传送。");
+            return;
+        }
+
+        var name = GetTeleportableAetherytes().FirstOrDefault(a => a.Id == post).Name ?? $"水晶 {post}";
+        if (!S.TeleporterIPC.TryTeleport(post, 0))
+        {
+            AutoHunt.NativeTeleport(post);
+            PluginLog.Information($"[AutoHunt] 立刻传送：Teleporter 不可用，改用游戏原生传送 → {name}（{post}）");
+        }
+        else
+        {
+            PluginLog.Information($"[AutoHunt] 立刻传送 → {name}（{post}）");
+        }
+        Notify.Info($"正在传送到 {name}…");
+    }
+
+    /// <summary>时间表行的「服务器传送」：立刻执行 DR 跨区指令（默认 /pdr worldtravel &lt;服务器&gt;），
+    /// 直接前往该服务器，不走跨区流程（不取消车头、不传送水晶、不获取车头、不开招募）。</summary>
+    public static void TravelToWorldNow(string world)
+    {
+        var target = world?.Trim() ?? "";
+        if (target.IsNullOrEmpty())
+        {
+            Notify.Error("请先在该行选择目标服务器。");
+            return;
+        }
+        if (!Player.Available)
+        {
+            Notify.Error("尚未进入游戏角色，无法跨区。");
+            return;
+        }
+        if (Active)
+        {
+            Notify.Error("跨区流程正在进行中，请等流程结束后再手动跨区。");
+            return;
+        }
+        if (Svc.Condition[ConditionFlag.BetweenAreas] || Svc.Condition[ConditionFlag.BetweenAreas51])
+        {
+            Notify.Info("正在过图，请稍后再试。");
+            return;
+        }
+
+        var cur = GetCurrentWorldName();
+        if (string.Equals(cur, target, StringComparison.Ordinal))
+        {
+            Notify.Info($"当前已在「{target}」，无需跨区。");
+            return;
+        }
+
+        Chat.ExecuteCommand($"{WorldTravelCommand} {target}");
+        PluginLog.Information($"[AutoHunt] 手动跨区：{WorldTravelCommand} {target}（当前 {cur}）");
+        Notify.Info($"已发送跨区指令，正在前往「{target}」…");
+    }
 }

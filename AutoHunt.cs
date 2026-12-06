@@ -121,6 +121,11 @@ public unsafe class AutoHunt : IDalamudPlugin
             // 使用统计上报：登录角色后按间隔上报，失败静默忽略，与总开关无关
             Services.StatsReporter.Update();
 
+            // 分区数据同步的套用：纯数据写入，与总开关 / 暂停无关。
+            // 必须放在总开关闸门之前——否则「只是打开窗口点同步、没开狩猎」时
+            // 下载成功的 JSON 永远不会被套用，表现为点了按钮状态毫无变化。
+            InstanceController.ApplyPendingSync();
+
             // 总开关闸门：关闭时停止一切并清空队列（提示一次），主循环不再推进任何控制器
             MasterSwitchGate();
             if (!Config.Enabled) return;
