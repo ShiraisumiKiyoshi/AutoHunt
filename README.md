@@ -4,18 +4,20 @@ FFXIV 国服 Dalamud 自动狩猎插件。作者：雷霆大宝贝
 
 ## 功能
 
-- **狩猎车跟随**：设定车头后，自动识别车头在任意聊天频道（说/喊/小队/通讯蛋/部队等）发送的地图坐标，自动插旗、上坐骑并飞行前往
+- **狩猎车跟随**：设定车头后，自动识别车头在任意聊天频道（说/喊/小队/通讯蛋/部队等）发送的地图坐标，自动打开坐标、上坐骑并飞行前往
 - **狩猎怪精确识别**：基于游戏数据表 NotoriousMonster 按 NameId 匹配，默认锁定 A/S 级狩猎怪（可在设置中开启 B 级）
 - **混合寻路**：远距离通过地图插旗 + vnavmesh flyflag 绕障飞行；近距离（<60m）自动切换 IPC 精确悬停，支持高度偏移
-- **自动战斗**：到达后自动索敌、进入战斗、施放技能（依赖 ReAction / BossMod 等插件时可配合）
+- **自动战斗**：到达后自动索敌、进入战斗、施放技能（依赖 RSR / BossMod 等插件时可配合）
 
 ## 依赖插件
 
-| 插件 | 用途 | 必需 |
-|---|---|---|
-| [vnavmesh](https://github.com/awgil/ffxiv_navmesh) | 寻路与飞行导航 | 是 |
-| Lifestream | 跨地图传送 | 推荐 |
-| Teleporter | 传送支持 | 推荐 |
+| 插件 | 用途 | 必需 | 链接 |
+|---|---|---|---|
+| vnavmesh | 寻路与飞行导航 | 是 | https://puni.sh/api/repository/veyn |
+| Lifestream | 服务器传送 | 推荐 | https://github.com/NightmareXIV/MyDalamudPlugins/raw/main/pluginmaster.json |
+| Rotation Solver Reborn | 自动输出 | 是 | https://github.com/FFXIV-CombatReborn/CombatRebornRepo/raw/main/pluginmaster.json |
+| Daily Routines - 快捷切换副本区 | 切换副本区 | 是 | https://raw.githubusercontent.com/AtmoOmen/DalamudPlugins/main/pluginmaster.json |
+| Boss Mod | 自动躲避机制 | 推荐 | https://github.com/LiangYuxuan/dalamud-plugin-cn-fetcher/raw/master/pluginmaster_gh.json |
 
 ## 安装
 
@@ -54,9 +56,11 @@ dotnet build -c Release
 ## 使用说明
 
 1. 游戏内输入 `/autohunt` 或 `/ah` 打开主窗口
-2. 在设置页填写车头角色名（也可以将自己设为车头，自行发坐标测试）
-3. 车头发送坐标消息（需包含地图链接或坐标数字），插件自动跟随
-4. 建议开启 Debug 开关排查触发问题
+2. 邮件车头血条选择设为车头或者在设置页填写车头角色名（也可以将自己设为车头，自行发坐标测试）
+3. 一键创建招募或者手动进入其他玩家招募
+4. 完成设置后主页点击启动狩猎
+5. 车头发送坐标消息（需包含地图链接或坐标数字），插件自动寻路
+6. 怪物血量到达设置阈值后自动下坐骑输出
 
 ## 免责声明
 
