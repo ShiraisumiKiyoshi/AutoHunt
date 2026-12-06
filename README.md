@@ -11,13 +11,13 @@ FFXIV 国服 Dalamud 自动狩猎插件。作者：雷霆大宝贝
 
 ## 依赖插件
 
-| 插件 | 用途 | 必需 | 链接 |
-|---|---|---|---|
-| vnavmesh | 寻路与飞行导航 | 是 | https://puni.sh/api/repository/veyn |
-| Lifestream | 服务器传送 | 推荐 | https://github.com/NightmareXIV/MyDalamudPlugins/raw/main/pluginmaster.json |
-| Rotation Solver Reborn | 自动输出 | 是 | https://github.com/FFXIV-CombatReborn/CombatRebornRepo/raw/main/pluginmaster.json |
-| Daily Routines - 快捷切换副本区 | 切换副本区 | 是 | https://raw.githubusercontent.com/AtmoOmen/DalamudPlugins/main/pluginmaster.json |
-| Boss Mod | 自动躲避机制 | 推荐 | https://github.com/LiangYuxuan/dalamud-plugin-cn-fetcher/raw/master/pluginmaster_gh.json |
+| 插件 | 用途 | 必需 |
+|---|---|---|
+| vnavmesh | 寻路与飞行导航 | 是 |
+| Lifestream | 服务器传送 | 推荐 |
+| Rotation Solver Reborn | 自动输出 | 是 |
+| Daily Routines - 快捷切换副本区 | 切换副本区 | 是 |
+| Boss Mod | 自动躲避机制 | 推荐 |
 
 ## 安装
 
